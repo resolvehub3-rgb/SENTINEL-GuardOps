@@ -12,6 +12,13 @@
 
   html {
     font-family: var(--font-sans);
+    scroll-padding-top: 84px;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
   }
 
   body {

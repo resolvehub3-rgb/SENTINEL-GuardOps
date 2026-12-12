@@ -1,7 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
+import { AnimatePresence, motion, useMotionValueEvent, useScroll } from 'motion/react';
 import { Menu, Moon, Sun, X, ArrowRight } from 'lucide-react';
 import { BrandLogo } from '../common/BrandLogo';
+import {
+  EASE_ARCHITECTURAL,
+  MotionViewSwitch,
+  ScrollProgressBar,
+  ScrollReveal,
+  ScrollToTopButton,
+} from '../common/ScrollMotion';
 import { useTheme } from '../../context/ThemeContext';
 import { useAuth } from '../../context/AuthContext';
 
@@ -19,6 +27,12 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
   const { pathname } = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
+
+  const { scrollY } = useScroll();
+  useMotionValueEvent(scrollY, 'change', (latest) => {
+    setScrolled(latest > 16);
+  });
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -38,8 +52,16 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen flex flex-col bg-white dark:bg-[#0B1324] text-slate-900 dark:text-slate-100">
+      <ScrollProgressBar />
+
       {/* Sticky Top Header */}
-      <header className="sticky top-0 z-40 h-[68px] border-b border-slate-200 dark:border-[#1E2E4A] bg-white/95 dark:bg-[#0B1324]/95 backdrop-blur-md">
+      <header
+        className={`sticky top-0 z-40 h-[68px] border-b transition-[background-color,border-color,box-shadow] duration-200 backdrop-blur-md ${
+          scrolled
+            ? 'border-slate-200/90 dark:border-[#1E2E4A] bg-white/95 dark:bg-[#0B1324]/95 shadow-[0_8px_24px_-14px_rgba(16,33,61,0.18)] dark:shadow-[0_10px_28px_-14px_rgba(0,0,0,0.6)]'
+            : 'border-slate-200/70 dark:border-[#1E2E4A]/80 bg-white/90 dark:bg-[#0B1324]/90'
+        }`}
+      >
         <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
           <Link to="/" className="shrink-0 focus:outline-none">
             <BrandLogo lightText={theme === 'dark'} />
@@ -126,63 +148,73 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
         </div>
 
         {/* Mobile Drawer */}
-        {mobileOpen && (
-          <div className="lg:hidden border-b border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#0F1B33] px-4 py-4 shadow-xl">
-            <nav aria-label="Mobile navigation" className="flex flex-col gap-1">
-              {NAV_LINKS.map((item) => (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  end={item.to === '/'}
-                  className={({ isActive }) =>
-                    `px-3.5 py-2.5 rounded-lg text-sm font-semibold transition-colors ${
-                      isActive
-                        ? 'text-[#10A878] bg-[#10A878]/10'
-                        : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/5'
-                    }`
-                  }
-                >
-                  {item.label}
-                </NavLink>
-              ))}
-            </nav>
-            <div className="mt-4 pt-4 border-t border-slate-200 dark:border-[#1E2E4A] flex flex-col gap-2.5">
-              {user ? (
-                <Link
-                  to={dashboardHomePath}
-                  className="h-11 rounded-xl bg-[#10A878] text-white text-sm font-bold flex items-center justify-center gap-2"
-                >
-                  <span>Open Dashboard</span>
-                  <ArrowRight className="w-4 h-4" />
-                </Link>
-              ) : (
-                <>
+        <AnimatePresence>
+          {mobileOpen && (
+            <motion.div
+              initial={{ opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.2, ease: EASE_ARCHITECTURAL }}
+              className="lg:hidden border-b border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#0F1B33] px-4 py-4 shadow-xl"
+            >
+              <nav aria-label="Mobile navigation" className="flex flex-col gap-1">
+                {NAV_LINKS.map((item) => (
+                  <NavLink
+                    key={item.to}
+                    to={item.to}
+                    end={item.to === '/'}
+                    className={({ isActive }) =>
+                      `px-3.5 py-2.5 rounded-lg text-sm font-semibold transition-colors ${
+                        isActive
+                          ? 'text-[#10A878] bg-[#10A878]/10'
+                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/5'
+                      }`
+                    }
+                  >
+                    {item.label}
+                  </NavLink>
+                ))}
+              </nav>
+              <div className="mt-4 pt-4 border-t border-slate-200 dark:border-[#1E2E4A] flex flex-col gap-2.5">
+                {user ? (
                   <Link
-                    to="/register"
+                    to={dashboardHomePath}
                     className="h-11 rounded-xl bg-[#10A878] text-white text-sm font-bold flex items-center justify-center gap-2"
                   >
-                    <span>Register Your Company</span>
+                    <span>Open Dashboard</span>
                     <ArrowRight className="w-4 h-4" />
                   </Link>
-                  <Link
-                    to="/login"
-                    className="h-11 rounded-xl border border-slate-200 dark:border-[#24395D] text-sm font-bold text-slate-800 dark:text-white flex items-center justify-center"
-                  >
-                    Login
-                  </Link>
-                </>
-              )}
-            </div>
-          </div>
-        )}
+                ) : (
+                  <>
+                    <Link
+                      to="/register"
+                      className="h-11 rounded-xl bg-[#10A878] text-white text-sm font-bold flex items-center justify-center gap-2"
+                    >
+                      <span>Register Your Company</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </Link>
+                    <Link
+                      to="/login"
+                      className="h-11 rounded-xl border border-slate-200 dark:border-[#24395D] text-sm font-bold text-slate-800 dark:text-white flex items-center justify-center"
+                    >
+                      Login
+                    </Link>
+                  </>
+                )}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </header>
 
       {/* Page Body */}
-      <main className="flex-1">{children}</main>
+      <main className="flex-1">
+        <MotionViewSwitch viewKey={pathname}>{children}</MotionViewSwitch>
+      </main>
 
       {/* Enterprise Footer */}
       <footer className="bg-[#10213D] text-slate-300 border-t border-[#1E355C]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 lg:py-14">
+        <ScrollReveal className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 lg:py-14">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-10">
             {/* Column 1: Brand Summary */}
             <div>
@@ -272,8 +304,10 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
               Enterprise Security Operations Management
             </p>
           </div>
-        </div>
+        </ScrollReveal>
       </footer>
+
+      <ScrollToTopButton />
     </div>
   );
 }

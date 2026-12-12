@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { BrandLogo } from '../components/common/BrandLogo';
+import { ScrollReveal } from '../components/common/ScrollMotion';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { usePageMeta } from '../utils/seo';
@@ -118,7 +119,7 @@ export function LoginPage() {
 
       {/* Centered Minimalist Auth Card */}
       <main className="w-full max-w-[460px] mx-auto my-8">
-        <div className="rounded-2xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] p-6 sm:p-8 shadow-xl">
+        <ScrollReveal immediate className="rounded-2xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] p-6 sm:p-8 shadow-xl">
           <div className="flex flex-col items-center text-center mb-6">
             <div className="mb-3">
               <BrandLogo compact size="lg" lightText={theme === 'dark'} />
@@ -207,7 +208,7 @@ export function LoginPage() {
               Register Your Company
             </Link>
           </p>
-        </div>
+        </ScrollReveal>
       </main>
 
       <footer className="text-center text-[11px] text-slate-500 dark:text-slate-500">

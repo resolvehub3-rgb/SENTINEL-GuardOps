@@ -19,6 +19,7 @@ import {
   Video,
 } from 'lucide-react';
 import { BrandLogo } from '../../components/common/BrandLogo';
+import { MotionViewSwitch, ScrollProgressBar } from '../../components/common/ScrollMotion';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { LoadingSkeleton } from '../../components/common/EmptyState';
 import { useAuth } from '../../context/AuthContext';
@@ -295,6 +296,7 @@ export function GuardMobilePortal() {
 
   return (
     <div className="min-h-screen bg-[#F1F5F9] dark:bg-[#0B1324] text-slate-900 dark:text-slate-100 flex flex-col">
+      <ScrollProgressBar />
       {/* Compact Mobile Top App Bar (52px) */}
       <header className="sticky top-0 z-30 h-[52px] bg-[#10213D] text-white border-b border-[#1D355D] px-4 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -333,6 +335,7 @@ export function GuardMobilePortal() {
 
       {/* Main Mobile-First Scrollable Content */}
       <main className="flex-1 w-full max-w-lg mx-auto px-4 pt-4 pb-24">
+        <MotionViewSwitch viewKey={`${bottomTab}:${actionView}`}>
         {loading || !state ? (
           <LoadingSkeleton rows={5} />
         ) : bottomTab === 'home' ? (
@@ -1145,6 +1148,7 @@ export function GuardMobilePortal() {
             </button>
           </div>
         )}
+        </MotionViewSwitch>
       </main>
 
       {/* Mobile Bottom Navigation Bar (60px) */}

@@ -145,8 +145,27 @@ const supabaseKey =
   process.env.VITE_SUPABASE_ANON_KEY ||
   '';
 
-const supabase: SupabaseClient | null =
-  supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
+function initSupabaseClient(): SupabaseClient | null {
+  if (!supabaseUrl || !supabaseKey || !/^https?:\/\//i.test(supabaseUrl)) {
+    return null;
+  }
+  try {
+    return createClient(supabaseUrl, supabaseKey);
+  } catch {
+    return null;
+  }
+}
+
+const supabase: SupabaseClient | null = initSupabaseClient();
+let supabaseAvailable = Boolean(supabase);
+
+function formatSupabaseError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === 'object' && 'message' in err) {
+    return String((err as { message: unknown }).message);
+  }
+  return String(err);
+}
 
 async function loadInitialDatabase(): Promise<GuardOpsDatabase> {
   const fallback = createInitialDatabase();
@@ -192,7 +211,11 @@ async function loadInitialDatabase(): Promise<GuardOpsDatabase> {
     if (insertError) throw insertError;
     return fallback;
   } catch (err) {
-    console.error('Failed to load GuardOps database from Supabase, using seed data:', err);
+    supabaseAvailable = false;
+    console.warn(
+      'Supabase unavailable, using in-memory seed data:',
+      formatSupabaseError(err),
+    );
     return fallback;
   }
 }
@@ -217,13 +240,29 @@ class DatabaseStore {
   }
 
   private save(snapshot: GuardOpsDatabase): void {
-    if (!supabase) return;
-    void supabase
-      .from('guardops_state')
-      .upsert({ id: 'main', data: snapshot, updated_at: new Date().toISOString() })
-      .then(({ error }) => {
-        if (error) console.error('Failed to persist GuardOps database to Supabase:', error);
-      });
+    if (!supabase || !supabaseAvailable) return;
+    void Promise.resolve(
+      supabase
+        .from('guardops_state')
+        .upsert({ id: 'main', data: snapshot, updated_at: new Date().toISOString() }),
+    ).then(
+      ({ error }) => {
+        if (error) {
+          supabaseAvailable = false;
+          console.warn(
+            'Supabase persistence disabled, using in-memory state:',
+            formatSupabaseError(error),
+          );
+        }
+      },
+      (err) => {
+        supabaseAvailable = false;
+        console.warn(
+          'Supabase persistence disabled, using in-memory state:',
+          formatSupabaseError(err),
+        );
+      },
+    );
   }
 
   public sanitizeUser(user: UserCredentialRecord): AuthUser {

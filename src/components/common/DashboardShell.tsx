@@ -11,7 +11,14 @@ import {
   X,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { BrandLogo } from './BrandLogo';
+import {
+  EASE_ARCHITECTURAL,
+  MotionViewSwitch,
+  ScrollProgressBar,
+  ScrollToTopButton,
+} from './ScrollMotion';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import type { NotificationRecord } from '../../types/guardops';
@@ -167,6 +174,8 @@ export function DashboardShell({
 
   return (
     <div className="min-h-screen flex bg-[#F1F5F9] dark:bg-[#0B1324] text-slate-900 dark:text-slate-100">
+      <ScrollProgressBar />
+
       {/* Desktop Sidebar */}
       <aside
         className={`hidden lg:block shrink-0 transition-all duration-200 ${
@@ -177,17 +186,29 @@ export function DashboardShell({
       </aside>
 
       {/* Mobile / Tablet Drawer Sidebar */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div
-            className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
-            onClick={() => setMobileOpen(false)}
-          />
-          <aside className="relative z-10 w-68 max-w-[82vw] h-full">
-            {renderNavContent(true)}
-          </aside>
-        </div>
-      )}
+      <AnimatePresence>
+        {mobileOpen && (
+          <div className="fixed inset-0 z-50 lg:hidden flex">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
+              onClick={() => setMobileOpen(false)}
+            />
+            <motion.aside
+              initial={{ x: '-100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '-100%' }}
+              transition={{ duration: 0.24, ease: EASE_ARCHITECTURAL }}
+              className="relative z-10 w-68 max-w-[82vw] h-full"
+            >
+              {renderNavContent(true)}
+            </motion.aside>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
@@ -249,8 +270,15 @@ export function DashboardShell({
                 )}
               </button>
 
-              {notifOpen && (
-                <div className="absolute right-0 mt-2 w-80 rounded-xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] text-slate-900 dark:text-slate-100 shadow-2xl overflow-hidden z-40">
+              <AnimatePresence>
+                {notifOpen && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 6, scale: 0.98 }}
+                    transition={{ duration: 0.16, ease: EASE_ARCHITECTURAL }}
+                    className="absolute right-0 mt-2 w-80 rounded-xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] text-slate-900 dark:text-slate-100 shadow-2xl overflow-hidden z-40"
+                  >
                   <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1E2E4A] flex items-center justify-between">
                     <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                       Notifications
@@ -289,8 +317,9 @@ export function DashboardShell({
                       ))
                     )}
                   </div>
-                </div>
+                </motion.div>
               )}
+              </AnimatePresence>
             </div>
 
             {/* User Profile Dropdown */}
@@ -310,8 +339,15 @@ export function DashboardShell({
                 <ChevronDown className="w-3.5 h-3.5 text-slate-300 shrink-0" />
               </button>
 
-              {profileOpen && (
-                <div className="absolute right-0 mt-2 w-60 rounded-xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] text-slate-900 dark:text-slate-100 shadow-2xl overflow-hidden z-40">
+              <AnimatePresence>
+                {profileOpen && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 6, scale: 0.98 }}
+                    transition={{ duration: 0.16, ease: EASE_ARCHITECTURAL }}
+                    className="absolute right-0 mt-2 w-60 rounded-xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] text-slate-900 dark:text-slate-100 shadow-2xl overflow-hidden z-40"
+                  >
                   <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1E2E4A]">
                     <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
                       {user?.name}
@@ -340,17 +376,19 @@ export function DashboardShell({
                       <span>Sign Out / Switch Portal</span>
                     </button>
                   </div>
-                </div>
+                </motion.div>
               )}
+              </AnimatePresence>
             </div>
           </div>
         </header>
 
         {/* Main Viewport */}
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
-          {children}
+          <MotionViewSwitch viewKey={activeRoute}>{children}</MotionViewSwitch>
         </main>
       </div>
+      <ScrollToTopButton />
     </div>
   );
 }

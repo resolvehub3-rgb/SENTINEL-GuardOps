@@ -1,6 +1,8 @@
 import React from 'react';
+import { motion } from 'motion/react';
 import { ArrowUpRight, ArrowDownRight, Minus } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
+import { EASE_ARCHITECTURAL } from './ScrollMotion';
 
 export type KpiTone = 'navy' | 'emerald' | 'amber' | 'indigo';
 
@@ -30,16 +32,8 @@ export function KpiCard({
   icon: Icon,
   onClick,
 }: KpiCardProps) {
-  const Wrapper = onClick ? 'button' : 'div';
-
-  return (
-    <Wrapper
-      type={onClick ? 'button' : undefined}
-      onClick={onClick}
-      className={`w-full text-left rounded-xl border p-4 transition-transform duration-150 ${
-        TONE_STYLES[tone]
-      } ${onClick ? 'hover:-translate-y-0.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#10A878]' : ''}`}
-    >
+  const cardContent = (
+    <>
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <div className="w-11 h-11 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
@@ -65,6 +59,34 @@ export function KpiCard({
           <span>{trend}</span>
         </div>
       )}
-    </Wrapper>
+    </>
+  );
+
+  if (onClick) {
+    return (
+      <motion.button
+        type="button"
+        onClick={onClick}
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        whileHover={{ y: -2 }}
+        whileTap={{ scale: 0.99 }}
+        transition={{ duration: 0.25, ease: EASE_ARCHITECTURAL }}
+        className={`w-full text-left rounded-xl border p-4 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#10A878] ${TONE_STYLES[tone]}`}
+      >
+        {cardContent}
+      </motion.button>
+    );
+  }
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.25, ease: EASE_ARCHITECTURAL }}
+      className={`w-full text-left rounded-xl border p-4 ${TONE_STYLES[tone]}`}
+    >
+      {cardContent}
+    </motion.div>
   );
 }

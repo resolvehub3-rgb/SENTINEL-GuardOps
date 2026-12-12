@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, CheckCircle2, Mail, MessageSquare, Building2 } from 'lucide-react';
 import { MarketingLayout } from '../../components/marketing/MarketingLayout';
+import { ScrollReveal } from '../../components/common/ScrollMotion';
 import { validateContactFormInput } from '../../utils/operations';
 import { usePageMeta } from '../../utils/seo';
 
@@ -60,27 +61,27 @@ export function ContactPage() {
 
   return (
     <MarketingLayout>
-      <section className="py-14 sm:py-20 bg-[#10213D] text-white border-b border-[#1E355C]">
+      <section className="py-14 sm:py-20 bg-[#10213D] text-white border-b border-[#1E355C] overflow-hidden">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="max-w-3xl">
+          <ScrollReveal immediate className="max-w-3xl">
             <p className="text-xs font-bold uppercase tracking-wider text-[#10A878] mb-3">
               Contact Samley Technologies
             </p>
-            <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight text-white">
+            <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight text-white [text-wrap:balance]">
               Let&apos;s Talk About Your Security Operations.
             </h1>
             <p className="mt-4 text-sm sm:text-base text-slate-300 leading-relaxed">
               Have questions about deploying Sentinel GuardOps across your security locations or
               setting up your company subscription? Send us an inquiry below.
             </p>
-          </div>
+          </ScrollReveal>
         </div>
       </section>
 
       <section className="py-16 sm:py-20 bg-white dark:bg-[#0B1324]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-12 gap-10">
           {/* Contact Form */}
-          <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-[#1E2E4A] bg-slate-50/70 dark:bg-[#121E36] p-6 sm:p-8">
+          <ScrollReveal immediate delay={0.06} className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-[#1E2E4A] bg-slate-50/70 dark:bg-[#121E36] p-6 sm:p-8">
             <h2 className="text-lg font-extrabold text-slate-900 dark:text-white mb-1">
               Send an Inquiry
             </h2>
@@ -247,10 +248,10 @@ export function ContactPage() {
                 </button>
               </form>
             )}
-          </div>
+          </ScrollReveal>
 
           {/* Guidance & Direct Channels Panel */}
-          <div className="lg:col-span-5 space-y-5">
+          <ScrollReveal immediate delay={0.12} direction="left" className="lg:col-span-5 space-y-5">
             <div className="rounded-2xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] p-6 space-y-4">
               <div className="flex items-center gap-2.5">
                 <Building2 className="w-5 h-5 text-[#10A878]" />
@@ -289,7 +290,7 @@ export function ContactPage() {
                 </span>
               </div>
             </div>
-          </div>
+          </ScrollReveal>
         </div>
       </section>
     </MarketingLayout>

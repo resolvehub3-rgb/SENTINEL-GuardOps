@@ -2,6 +2,7 @@ import React from 'react';
 import { Shield, Target, Eye, Layers } from 'lucide-react';
 import { MarketingLayout } from '../../components/marketing/MarketingLayout';
 import { FinalCtaSection } from '../../components/marketing/FinalCtaSection';
+import { ScrollReveal, ScrollStagger, ScrollStaggerItem } from '../../components/common/ScrollMotion';
 import { usePageMeta } from '../../utils/seo';
 
 const ABOUT_PILLARS = [
@@ -40,47 +41,46 @@ export function AboutPage() {
   return (
     <MarketingLayout>
       {/* Header */}
-      <section className="py-14 sm:py-20 bg-[#10213D] text-white border-b border-[#1E355C]">
+      <section className="py-14 sm:py-20 bg-[#10213D] text-white border-b border-[#1E355C] overflow-hidden">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="max-w-3xl">
+          <ScrollReveal immediate className="max-w-3xl">
             <p className="text-xs font-bold uppercase tracking-wider text-[#10A878] mb-3">
               About Sentinel GuardOps
             </p>
-            <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight text-white">
+            <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight text-white [text-wrap:balance]">
               Technology That Strengthens Security Operations.
             </h1>
             <p className="mt-4 text-sm sm:text-base text-slate-300 leading-relaxed">
               Developed by Samley Technologies, Sentinel GuardOps brings enterprise operational structure
               to private security firms—from head-office command to the front gate.
             </p>
-          </div>
+          </ScrollReveal>
         </div>
       </section>
 
       {/* Story, Mission, Vision, Approach */}
       <section className="py-16 sm:py-20 bg-white dark:bg-[#0B1324]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <ScrollStagger className="grid grid-cols-1 md:grid-cols-2 gap-6">
             {ABOUT_PILLARS.map((pillar) => {
               const Icon = pillar.icon;
               return (
-                <div
-                  key={pillar.title}
-                  className="rounded-2xl border border-slate-200 dark:border-[#1E2E4A] bg-slate-50/70 dark:bg-[#121E36] p-7 sm:p-8"
-                >
-                  <div className="w-11 h-11 rounded-xl bg-[#10213D] text-[#10A878] flex items-center justify-center mb-4">
-                    <Icon className="w-5 h-5" />
+                <ScrollStaggerItem key={pillar.title} hoverLift className="h-full">
+                  <div className="h-full rounded-2xl border border-slate-200 dark:border-[#1E2E4A] bg-slate-50/70 dark:bg-[#121E36] p-7 sm:p-8 transition-colors hover:border-slate-300 dark:hover:border-[#2C4268]">
+                    <div className="w-11 h-11 rounded-xl bg-[#10213D] text-[#10A878] flex items-center justify-center mb-4">
+                      <Icon className="w-5 h-5" />
+                    </div>
+                    <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
+                      {pillar.title}
+                    </h2>
+                    <p className="mt-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                      {pillar.content}
+                    </p>
                   </div>
-                  <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
-                    {pillar.title}
-                  </h2>
-                  <p className="mt-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                    {pillar.content}
-                  </p>
-                </div>
+                </ScrollStaggerItem>
               );
             })}
-          </div>
+          </ScrollStagger>
         </div>
       </section>
 

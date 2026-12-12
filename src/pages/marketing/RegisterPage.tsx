@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, Building2, CheckCircle2, Lock, Mail, Phone, User } from 'lucide-react';
 import { MarketingLayout } from '../../components/marketing/MarketingLayout';
+import { ScrollReveal } from '../../components/common/ScrollMotion';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { validateCompanyRegistrationInput } from '../../utils/operations';
@@ -67,7 +68,7 @@ export function RegisterPage() {
       <section className="py-12 sm:py-16 bg-slate-50 dark:bg-[#0D162B]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
           {/* Left Context Column */}
-          <div className="lg:col-span-5 space-y-6 pt-2">
+          <ScrollReveal immediate className="lg:col-span-5 space-y-6 pt-2">
             <div>
               <p className="text-xs font-bold uppercase tracking-wider text-[#10A878] mb-2">
                 Company Onboarding
@@ -105,10 +106,10 @@ export function RegisterPage() {
                 </li>
               </ul>
             </div>
-          </div>
+          </ScrollReveal>
 
           {/* Right Registration Form */}
-          <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] p-6 sm:p-8 shadow-xl">
+          <ScrollReveal immediate delay={0.08} direction="left" className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] p-6 sm:p-8 shadow-xl">
             <h2 className="text-xl font-extrabold text-slate-900 dark:text-white">
               Register Your Security Company
             </h2>
@@ -250,7 +251,7 @@ export function RegisterPage() {
                 Sign in to your portal
               </Link>
             </div>
-          </div>
+          </ScrollReveal>
         </div>
       </section>
     </MarketingLayout>
