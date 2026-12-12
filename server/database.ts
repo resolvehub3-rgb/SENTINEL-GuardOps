@@ -1,6 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import 'dotenv/config';
 import crypto from 'node:crypto';
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import type {
   ActivityEvent,
   AnnouncementRecord,
@@ -65,9 +65,6 @@ export interface GuardOpsDatabase {
   maintenanceHistory: MaintenanceHistoryRecord[];
 }
 
-const DB_DIR = path.resolve(process.cwd(), 'data');
-const DB_FILE = path.join(DB_DIR, 'guardops-db.json');
-
 export function hashPassword(password: string): string {
   return crypto.createHash('sha256').update(password).digest('hex');
 }
@@ -75,45 +72,10 @@ export function hashPassword(password: string): string {
 function createInitialDatabase(): GuardOpsDatabase {
   const users: UserCredentialRecord[] = [
     {
-      id: 'usr-company-1',
-      name: 'Company Owner',
-      email: 'owner@sentinelguardops.com',
-      passwordHash: hashPassword('GuardOps!2026'),
-      role: 'company',
-      companyId: 'comp-default',
-      companyName: 'Company Workspace',
-      initials: 'CO',
-      title: 'Company Owner',
-    },
-    {
-      id: 'usr-sup-1',
-      name: 'Operations Supervisor',
-      email: 'supervisor@sentinelguardops.com',
-      passwordHash: hashPassword('GuardOps!2026'),
-      role: 'supervisor',
-      companyId: 'comp-default',
-      companyName: 'Company Workspace',
-      employeeId: 'SUP-001',
-      initials: 'SP',
-      title: 'Field Supervisor',
-    },
-    {
-      id: 'usr-guard-1',
-      name: 'Security Guard',
-      email: 'guard@sentinelguardops.com',
-      passwordHash: hashPassword('GuardOps!2026'),
-      role: 'guard',
-      companyId: 'comp-default',
-      companyName: 'Company Workspace',
-      employeeId: 'GRD-001',
-      initials: 'SG',
-      title: 'Security Officer',
-    },
-    {
       id: 'usr-admin-1',
       name: 'Platform Super Admin',
-      email: 'admin@samleytechnologies.com',
-      passwordHash: hashPassword('GuardOps!2026'),
+      email: 'samteck@gmail.com',
+      passwordHash: hashPassword('GoodGod1$'),
       role: 'admin',
       companyName: 'Samley Technologies',
       initials: 'SA',
@@ -175,47 +137,73 @@ function createInitialDatabase(): GuardOpsDatabase {
   };
 }
 
-class DatabaseStore {
-  private data: GuardOpsDatabase;
+const supabaseUrl =
+  process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+const supabaseKey =
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
+  process.env.VITE_SUPABASE_ANON_KEY ||
+  '';
 
-  constructor() {
-    this.data = this.load();
-  }
+const supabase: SupabaseClient | null =
+  supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
 
-  private load(): GuardOpsDatabase {
-    const fallback = createInitialDatabase();
-    try {
-      if (fs.existsSync(DB_FILE)) {
-        const raw = fs.readFileSync(DB_FILE, 'utf-8');
-        const parsed = JSON.parse(raw) as Partial<GuardOpsDatabase>;
-        return {
-          ...fallback,
-          ...parsed,
-          maintenance: parsed.maintenance
-            ? {
-                ...fallback.maintenance,
-                ...parsed.maintenance,
-                affectedScopes: {
-                  ...fallback.maintenance.affectedScopes,
-                  ...(parsed.maintenance.affectedScopes ?? {}),
-                },
-              }
-            : fallback.maintenance,
-          maintenanceHistory: parsed.maintenanceHistory ?? fallback.maintenanceHistory,
-        };
-      }
-    } catch (err) {
-      console.error('Failed to load GuardOps database, initializing fresh store:', err);
-    }
-    this.save(fallback);
+async function loadInitialDatabase(): Promise<GuardOpsDatabase> {
+  const fallback = createInitialDatabase();
+  if (!supabase) {
+    console.warn('Supabase is not configured. Using in-memory seed data.');
     return fallback;
   }
 
-  private save(snapshot: GuardOpsDatabase): void {
-    fs.mkdirSync(DB_DIR, { recursive: true });
-    const tmpFile = `${DB_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(snapshot, null, 2), 'utf-8');
-    fs.renameSync(tmpFile, DB_FILE);
+  try {
+    const { data, error } = await supabase
+      .from('guardops_state')
+      .select('data')
+      .eq('id', 'main')
+      .maybeSingle();
+
+    if (error) throw error;
+
+    if (data?.data) {
+      const parsed = data.data as Partial<GuardOpsDatabase>;
+      return {
+        ...fallback,
+        ...parsed,
+        maintenance: parsed.maintenance
+          ? {
+              ...fallback.maintenance,
+              ...parsed.maintenance,
+              affectedScopes: {
+                ...fallback.maintenance.affectedScopes,
+                ...(parsed.maintenance.affectedScopes ?? {}),
+              },
+            }
+          : fallback.maintenance,
+        maintenanceHistory:
+          parsed.maintenanceHistory ?? fallback.maintenanceHistory,
+      };
+    }
+
+    // Seed the remote database with the initial super-admin state.
+    const { error: insertError } = await supabase
+      .from('guardops_state')
+      .upsert({ id: 'main', data: fallback, updated_at: new Date().toISOString() });
+
+    if (insertError) throw insertError;
+    return fallback;
+  } catch (err) {
+    console.error('Failed to load GuardOps database from Supabase, using seed data:', err);
+    return fallback;
+  }
+}
+
+const loadedData = await loadInitialDatabase();
+
+class DatabaseStore {
+  private data: GuardOpsDatabase;
+
+  constructor(initial: GuardOpsDatabase) {
+    this.data = initial;
   }
 
   public read(): GuardOpsDatabase {
@@ -226,6 +214,16 @@ class DatabaseStore {
     const result = fn(this.data);
     this.save(this.data);
     return result;
+  }
+
+  private save(snapshot: GuardOpsDatabase): void {
+    if (!supabase) return;
+    void supabase
+      .from('guardops_state')
+      .upsert({ id: 'main', data: snapshot, updated_at: new Date().toISOString() })
+      .then(({ error }) => {
+        if (error) console.error('Failed to persist GuardOps database to Supabase:', error);
+      });
   }
 
   public sanitizeUser(user: UserCredentialRecord): AuthUser {
@@ -246,4 +244,5 @@ class DatabaseStore {
   }
 }
 
-export const dbStore = new DatabaseStore();
+export const dbStore = new DatabaseStore(loadedData);
+export { supabase };

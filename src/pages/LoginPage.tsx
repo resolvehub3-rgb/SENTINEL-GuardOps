@@ -10,6 +10,8 @@ import {
   Sun,
   Moon,
   ArrowLeft,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { BrandLogo } from '../components/common/BrandLogo';
@@ -59,6 +61,7 @@ export function LoginPage() {
   const { theme, toggleTheme } = useTheme();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -170,13 +173,21 @@ export function LoginPage() {
                 <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   id="login-password"
-                  type="password"
+                  type={showPassword ? 'text' : 'password'}
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••••••"
-                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-[#24395D] bg-slate-50 dark:bg-[#0D182D] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-[#10A878]"
+                  className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-200 dark:border-[#24395D] bg-slate-50 dark:bg-[#0D182D] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-[#10A878]"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
               </div>
             </div>
 
@@ -190,45 +201,12 @@ export function LoginPage() {
             </button>
           </form>
 
-          {/* Role-Isolated Portal Quick Entry */}
-          <div className="mt-6 pt-5 border-t border-slate-200 dark:border-[#1E2E4A]">
-            <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 text-center mb-3">
-              Select an isolated role portal
-            </p>
-            <div className="grid grid-cols-2 gap-2.5">
-              {PORTALS.map((portal) => {
-                const Icon = portal.icon;
-                const isBusy = submitting === portal.role;
-                return (
-                  <button
-                    key={portal.role}
-                    type="button"
-                    disabled={submitting !== null}
-                    onClick={() => void handlePortalAccess(portal.role)}
-                    className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-[#24395D] bg-slate-50/80 dark:bg-[#0D182D] hover:border-[#10A878] hover:bg-emerald-500/5 text-left transition-colors cursor-pointer disabled:opacity-60"
-                  >
-                    <div className="w-8 h-8 rounded-lg bg-[#10213D] text-[#10A878] flex items-center justify-center shrink-0">
-                      <Icon className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                        {isBusy ? 'Opening...' : portal.title}
-                      </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {portal.subtitle}
-                      </p>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-            <p className="mt-5 text-center text-xs text-slate-500 dark:text-slate-400">
-              New security company?{' '}
-              <Link to="/register" className="font-bold text-[#10A878] hover:underline">
-                Register Your Company
-              </Link>
-            </p>
-          </div>
+          <p className="mt-5 text-center text-xs text-slate-500 dark:text-slate-400">
+            New security company?{' '}
+            <Link to="/register" className="font-bold text-[#10A878] hover:underline">
+              Register Your Company
+            </Link>
+          </p>
         </div>
       </main>
 
