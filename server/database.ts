@@ -21,10 +21,11 @@ import type {
   OccurrenceRecord,
   PlatformUserRecord,
   ShiftReportRecord,
+  SmsTransactionRecord,
+  SosAlertRecord,
   SupervisorRecord,
   SupportTicketRecord,
   SystemServiceHealthRecord,
-  UserRole,
 } from '../src/types/guardops.ts';
 
 export interface UserCredentialRecord extends AuthUser {
@@ -52,6 +53,8 @@ export interface GuardOpsDatabase {
   auditLogs: AuditLogRecord[];
   systemHealth: SystemServiceHealthRecord[];
   guardShiftHistory: GuardShiftHistoryItem[];
+  smsTransactions: SmsTransactionRecord[];
+  sosAlerts: SosAlertRecord[];
   incidentSeries: {
     today: Array<{ label: string; current: number; previous: number }>;
     '7d': Array<{ label: string; current: number; previous: number }>;
@@ -104,6 +107,8 @@ function createInitialDatabase(): GuardOpsDatabase {
     auditLogs: [],
     systemHealth: [],
     guardShiftHistory: [],
+    smsTransactions: [],
+    sosAlerts: [],
     incidentSeries: {
       today: [],
       '7d': [],
@@ -170,24 +175,53 @@ function formatSupabaseError(err: unknown): string {
 async function loadInitialDatabase(): Promise<GuardOpsDatabase> {
   const fallback = createInitialDatabase();
   if (!supabase) {
-    console.warn('Supabase is not configured. Using in-memory seed data.');
+    console.warn('Supabase is not configured. Using empty in-memory store.');
     return fallback;
   }
 
   try {
-    const { data, error } = await supabase
-      .from('guardops_state')
-      .select('data')
-      .eq('id', 'main')
-      .maybeSingle();
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error('Supabase connection timed out')), 3000);
+    });
+
+    const { data, error } = await Promise.race([
+      supabase
+        .from('guardops_state')
+        .select('data')
+        .eq('id', 'main')
+        .maybeSingle(),
+      timeoutPromise,
+    ]);
 
     if (error) throw error;
 
     if (data?.data) {
       const parsed = data.data as Partial<GuardOpsDatabase>;
-      return {
+      const cleanAvatar = (val: string | undefined) =>
+        val && val.startsWith('/src/assets/images/avatar_') ? '' : (val ?? '');
+      const hydrated: GuardOpsDatabase = {
         ...fallback,
         ...parsed,
+        users: (parsed.users ?? fallback.users).map((u) => ({
+          ...u,
+          avatar: u.avatar ? cleanAvatar(u.avatar) : u.avatar,
+        })),
+        supervisors: (parsed.supervisors ?? []).map((s) => ({
+          ...s,
+          avatar: cleanAvatar(s.avatar),
+        })),
+        guards: (parsed.guards ?? []).map((g) => ({
+          ...g,
+          avatar: cleanAvatar(g.avatar),
+        })),
+        shiftReports: (parsed.shiftReports ?? []).map((r) => ({
+          ...r,
+          guardAvatar: cleanAvatar(r.guardAvatar),
+        })),
+        auditLogs: (parsed.auditLogs ?? []).map((a) => ({
+          ...a,
+          ipAddress: a.ipAddress === '10.24.18.9' ? 'recorded' : a.ipAddress,
+        })),
         maintenance: parsed.maintenance
           ? {
               ...fallback.maintenance,
@@ -200,33 +234,45 @@ async function loadInitialDatabase(): Promise<GuardOpsDatabase> {
           : fallback.maintenance,
         maintenanceHistory:
           parsed.maintenanceHistory ?? fallback.maintenanceHistory,
+        smsTransactions:
+          parsed.smsTransactions ?? fallback.smsTransactions,
+        sosAlerts: parsed.sosAlerts ?? fallback.sosAlerts,
       };
+      return hydrated;
     }
 
     // Seed the remote database with the initial super-admin state.
-    const { error: insertError } = await supabase
-      .from('guardops_state')
-      .upsert({ id: 'main', data: fallback, updated_at: new Date().toISOString() });
+    const { error: insertError } = await Promise.race([
+      supabase
+        .from('guardops_state')
+        .upsert({ id: 'main', data: fallback, updated_at: new Date().toISOString() }),
+      timeoutPromise,
+    ]);
 
     if (insertError) throw insertError;
     return fallback;
   } catch (err) {
     supabaseAvailable = false;
     console.warn(
-      'Supabase unavailable, using in-memory seed data:',
+      'Supabase unavailable, using empty in-memory store:',
       formatSupabaseError(err),
     );
     return fallback;
   }
 }
 
-const loadedData = await loadInitialDatabase();
-
 class DatabaseStore {
   private data: GuardOpsDatabase;
+  private initialized = false;
 
   constructor(initial: GuardOpsDatabase) {
     this.data = initial;
+  }
+
+  public async init(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
+    this.data = await loadInitialDatabase();
   }
 
   public read(): GuardOpsDatabase {
@@ -274,14 +320,10 @@ class DatabaseStore {
     return this.data.users.find((u) => u.email.toLowerCase() === email.trim().toLowerCase());
   }
 
-  public findUserByRole(role: UserRole): UserCredentialRecord | undefined {
-    return this.data.users.find((u) => u.role === role);
-  }
-
   public findUserById(id: string): UserCredentialRecord | undefined {
     return this.data.users.find((u) => u.id === id);
   }
 }
 
-export const dbStore = new DatabaseStore(loadedData);
+export const dbStore = new DatabaseStore(createInitialDatabase());
 export { supabase };

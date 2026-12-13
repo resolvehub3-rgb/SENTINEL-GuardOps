@@ -1,11 +1,7 @@
 import React, { useState } from 'react';
 import {
-  Building2,
-  ClipboardCheck,
   Lock,
   Mail,
-  Smartphone,
-  ShieldCheck,
   ArrowRight,
   Sun,
   Moon,
@@ -19,46 +15,13 @@ import { ScrollReveal } from '../components/common/ScrollMotion';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { usePageMeta } from '../utils/seo';
-import type { UserRole } from '../types/guardops';
-
-const PORTALS: Array<{
-  role: UserRole;
-  title: string;
-  subtitle: string;
-  icon: typeof Building2;
-}> = [
-  {
-    role: 'company',
-    title: 'Company Owner',
-    subtitle: 'Operations Command',
-    icon: Building2,
-  },
-  {
-    role: 'supervisor',
-    title: 'Supervisor',
-    subtitle: 'Field Ops Lead',
-    icon: ClipboardCheck,
-  },
-  {
-    role: 'guard',
-    title: 'Security Guard',
-    subtitle: 'Mobile Duty App',
-    icon: Smartphone,
-  },
-  {
-    role: 'admin',
-    title: 'Super Admin',
-    subtitle: 'Samley Platform',
-    icon: ShieldCheck,
-  },
-];
 
 export function LoginPage() {
   usePageMeta(
     'Sign In | Sentinel GuardOps',
     'Sign in to your Sentinel GuardOps Company, Supervisor, Guard, or Platform Admin portal.',
   );
-  const { loginWithCredentials, loginToPortal } = useAuth();
+  const { loginWithCredentials } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -74,18 +37,6 @@ export function LoginPage() {
       await loginWithCredentials(email, password);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in');
-    } finally {
-      setSubmitting(null);
-    }
-  };
-
-  const handlePortalAccess = async (role: UserRole) => {
-    setError(null);
-    setSubmitting(role);
-    try {
-      await loginToPortal(role);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Portal sign-in failed');
     } finally {
       setSubmitting(null);
     }

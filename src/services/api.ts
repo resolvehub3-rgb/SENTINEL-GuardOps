@@ -1,4 +1,4 @@
-import type { AuthUser, UserRole } from '../types/guardops';
+import type { AuthUser } from '../types/guardops';
 
 const TOKEN_STORAGE_KEY = 'guardops_auth_token';
 
@@ -60,11 +60,6 @@ export const authApi = {
     apiRequest<{ user: AuthUser; token: string }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
-    }),
-  portalLogin: (role: UserRole) =>
-    apiRequest<{ user: AuthUser; token: string }>('/api/auth/portal', {
-      method: 'POST',
-      body: JSON.stringify({ role }),
     }),
   registerCompany: (payload: {
     companyName: string;

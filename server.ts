@@ -11,6 +11,10 @@ import {
   computeCompanyMetrics,
   computeSupervisorMetrics,
   filterOnDutyGuardsForLiveMap,
+  isValidSmsPhoneNumber,
+  normalizePhoneForSms,
+  sanitizeSosNote,
+  sortSosAlertsByUrgency,
   validateClientOnboardingInput,
   validateIncidentInput,
   validateMaintenanceConfigInput,
@@ -29,6 +33,11 @@ import type {
   MaintenanceConfig,
   OccurrenceRecord,
   ShiftReportRecord,
+  SmsCategory,
+  SmsDispatchStatus,
+  SmsRecipientRole,
+  SmsTransactionRecord,
+  SosAlertRecord,
   UserRole,
 } from './src/types/guardops.ts';
 
@@ -82,6 +91,18 @@ function createSessionForUser(user: AuthUser, res: Response): string {
   return token;
 }
 
+function resolveClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  const raw = Array.isArray(forwarded)
+    ? forwarded[0]
+    : typeof forwarded === 'string'
+      ? forwarded.split(',')[0]
+      : '';
+  const candidate = (raw || req.ip || req.socket.remoteAddress || '').trim();
+  if (!candidate) return 'unknown';
+  return candidate.startsWith('::ffff:') ? candidate.slice(7) : candidate;
+}
+
 interface AuthedRequest extends Request {
   authUser?: AuthUser;
   sessionToken?: string;
@@ -122,7 +143,82 @@ function requireRole(allowed: UserRole[]) {
   };
 }
 
+function parseCoordinatePair(
+  rawLat: unknown,
+  rawLng: unknown,
+): { latitude: number; longitude: number } | null {
+  const latitude = typeof rawLat === 'number' ? rawLat : Number(rawLat);
+  const longitude = typeof rawLng === 'number' ? rawLng : Number(rawLng);
+  if (
+    !Number.isFinite(latitude) ||
+    !Number.isFinite(longitude) ||
+    latitude < -90 ||
+    latitude > 90 ||
+    longitude < -180 ||
+    longitude > 180
+  ) {
+    return null;
+  }
+  return { latitude, longitude };
+}
+
+async function geocodeAddress(
+  address: string,
+): Promise<{ latitude: number; longitude: number; formattedAddress?: string } | null> {
+  const apiKey = process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY;
+  const trimmed = address.trim();
+  if (!apiKey || trimmed.length < 3) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2500);
+  try {
+    const params = new URLSearchParams({
+      regionCode: 'gh',
+      'locationBias.rectangle.low.latitude': '4.65',
+      'locationBias.rectangle.low.longitude': '-3.35',
+      'locationBias.rectangle.high.latitude': '11.25',
+      'locationBias.rectangle.high.longitude': '1.30',
+    });
+    const url = `https://geocode.googleapis.com/v4/geocode/address/${encodeURIComponent(trimmed)}?${params.toString()}`;
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask': 'results.placeId,results.location,results.formattedAddress',
+        'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      if (response.status === 429) {
+        console.warn('Geocoding API quota exceeded (429); skipping server geocode.');
+      }
+      return null;
+    }
+    const payload = (await response.json()) as {
+      results?: Array<{
+        location?: { latitude?: number; longitude?: number };
+        formattedAddress?: string;
+      }>;
+    };
+    const first = payload.results?.[0];
+    const coords = parseCoordinatePair(first?.location?.latitude, first?.location?.longitude);
+    if (!coords) return null;
+    return {
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      formattedAddress: first?.formattedAddress,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function startServer(): Promise<void> {
+  await dbStore.init();
   const app = express();
   app.use(express.json({ limit: '4mb' }));
 
@@ -136,6 +232,176 @@ async function startServer(): Promise<void> {
         client.send(message);
       }
     }
+  }
+
+  function generateTemporaryPasscode(): string {
+    return crypto.randomBytes(4).toString('hex').toUpperCase();
+  }
+
+  function makeUserInitials(fullName: string): string {
+    return (
+      fullName
+        .trim()
+        .split(/\s+/)
+        .slice(0, 2)
+        .map((part) => part[0]?.toUpperCase() ?? '')
+        .join('') || 'SG'
+    );
+  }
+
+  function resolveAppLoginUrl(req: Request): string {
+    if (process.env.APP_URL) return `${process.env.APP_URL.replace(/\/$/, '')}/login`;
+    const host = req.get('host');
+    const proto = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']).split(',')[0] : req.protocol;
+    if (host) return `${proto || 'https'}://${host}/login`;
+    return '/login';
+  }
+
+  async function dispatchRealTimeSms(params: {
+    companyId: string;
+    recipientName: string;
+    recipientRole: SmsRecipientRole;
+    to: string;
+    category: SmsCategory;
+    message: string;
+    messagePreview?: string;
+  }): Promise<SmsTransactionRecord> {
+    const normalizedPhone = normalizePhoneForSms(params.to);
+    const mode: 'sandbox' | 'live' =
+      (process.env.SASUSYNC_MODE || 'sandbox').toLowerCase() === 'live' ? 'live' : 'sandbox';
+    const baseUrl = (process.env.SASUSYNC_BASE_URL || 'https://sms.sasusync.com').replace(/\/$/, '');
+    const apiKey = process.env.SASUSYNC_API_KEY?.trim();
+    const senderId = process.env.SASUSYNC_SENDER_ID?.trim();
+    const preview = params.messagePreview ?? params.message;
+    const nowIso = new Date().toISOString();
+
+    let status: SmsDispatchStatus = 'failed';
+    let taskId: string | undefined;
+    let errorReason: string | undefined;
+
+    if (!isValidSmsPhoneNumber(normalizedPhone)) {
+      errorReason = 'Invalid or missing recipient phone number.';
+    } else {
+      const comp = dbStore.read().companies.find((c) => c.id === params.companyId);
+      if (comp && comp.smsCreditsLimit > 0 && comp.smsCreditsUsed >= comp.smsCreditsLimit) {
+        errorReason = 'Company monthly SMS credit limit reached.';
+      } else if (!apiKey || !senderId) {
+        status = 'not_configured';
+        errorReason = 'Set SASUSYNC_API_KEY and SASUSYNC_SENDER_ID in server secrets to deliver live SMS.';
+      } else {
+        const endpoint =
+          mode === 'live' ? `${baseUrl}/api/v1/send` : `${baseUrl}/smssandbox/v1/send`;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 6000);
+        try {
+          const providerRes = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              'X-API-Key': apiKey,
+              'Content-Type': 'application/json',
+              'Idempotency-Key': crypto.randomUUID(),
+            },
+            body: JSON.stringify({
+              sender: senderId,
+              recipients: [normalizedPhone],
+              message: params.message,
+            }),
+            signal: controller.signal,
+          });
+          const rawText = await providerRes.text();
+          let parsed: Record<string, unknown> = {};
+          try {
+            parsed = JSON.parse(rawText) as Record<string, unknown>;
+          } catch {
+            parsed = { raw: rawText };
+          }
+          const dataObj =
+            parsed.data && typeof parsed.data === 'object'
+              ? (parsed.data as Record<string, unknown>)
+              : undefined;
+          const rawTaskId = dataObj?.task_id ?? dataObj?.job_id;
+          if (rawTaskId) taskId = String(rawTaskId);
+
+          if (!providerRes.ok) {
+            status = 'failed';
+            errorReason = String(
+              parsed.detail || parsed.message || parsed.error || `SasuSync HTTP ${providerRes.status}`,
+            );
+          } else if (parsed.queued) {
+            status = 'queued';
+          } else if (parsed.success !== false) {
+            status = 'sent';
+          } else {
+            status = 'failed';
+            errorReason = String(parsed.message || parsed.error || 'SMS rejected by gateway');
+          }
+        } catch (err) {
+          status = 'failed';
+          errorReason = err instanceof Error ? err.message : 'Unable to reach SMS gateway';
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+    }
+
+    const tx: SmsTransactionRecord = {
+      id: `sms-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      companyId: params.companyId,
+      recipientName: params.recipientName,
+      recipientRole: params.recipientRole,
+      recipientPhone: normalizedPhone || params.to,
+      category: params.category,
+      messagePreview: preview,
+      status,
+      mode,
+      taskId,
+      errorReason,
+      createdAt: nowIso,
+    };
+
+    dbStore.mutate((db) => {
+      db.smsTransactions.unshift(tx);
+      db.smsTransactions = db.smsTransactions.slice(0, 200);
+
+      if (status === 'sent' || status === 'queued') {
+        const comp = db.companies.find((c) => c.id === params.companyId);
+        if (comp) {
+          comp.smsCreditsUsed += 1;
+        }
+      }
+
+      db.activities.unshift({
+        id: `act-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        companyId: params.companyId,
+        scope: 'company',
+        type: 'assignment',
+        message:
+          status === 'sent' || status === 'queued'
+            ? `Real-time SMS ${status} to ${params.recipientName} (${tx.recipientPhone})`
+            : status === 'not_configured'
+              ? `SMS queued pending SasuSync keys for ${params.recipientName} (${tx.recipientPhone})`
+              : `SMS delivery failed for ${params.recipientName} (${tx.recipientPhone})`,
+        timeAgo: 'Just now',
+        createdAt: nowIso,
+        statusLabel:
+          status === 'sent'
+            ? 'SMS Sent'
+            : status === 'queued'
+              ? 'SMS Queued'
+              : status === 'not_configured'
+                ? 'SMS Config Needed'
+                : 'SMS Failed',
+        tone:
+          status === 'sent' || status === 'queued'
+            ? 'emerald'
+            : status === 'not_configured'
+              ? 'amber'
+              : 'red',
+      });
+    });
+
+    broadcastEvent('sms:dispatched', tx);
+    return tx;
   }
 
   wss.on('connection', (ws) => {
@@ -162,23 +428,6 @@ async function startServer(): Promise<void> {
     const userRecord = dbStore.findUserByEmail(email);
     if (!userRecord || userRecord.passwordHash !== hashPassword(password)) {
       res.status(401).json({ error: 'Invalid credentials' });
-      return;
-    }
-    const safeUser = dbStore.sanitizeUser(userRecord);
-    const token = createSessionForUser(safeUser, res);
-    res.json({ user: safeUser, token });
-  });
-
-  // Role-isolated preview sign-in endpoint (authenticates into that specific role's server session)
-  app.post('/api/auth/portal', (req, res) => {
-    const { role } = req.body as { role?: UserRole };
-    if (!role || !['company', 'supervisor', 'guard', 'admin'].includes(role)) {
-      res.status(400).json({ error: 'Valid role is required' });
-      return;
-    }
-    const userRecord = dbStore.findUserByRole(role);
-    if (!userRecord) {
-      res.status(404).json({ error: 'Role account not configured' });
       return;
     }
     const safeUser = dbStore.sanitizeUser(userRecord);
@@ -327,7 +576,7 @@ async function startServer(): Promise<void> {
   // =========================================================================
   app.get('/api/company/overview', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
     const db = dbStore.read();
-    const companyId = req.authUser!.companyId ?? 'comp-default';
+    const companyId = req.authUser!.companyId ?? '';
     const companyGuards = db.guards.filter((g) => g.companyId === companyId);
     const companyLocations = db.locations.filter((l) => l.companyId === companyId);
     const companyIncidents = db.incidents.filter((i) => i.companyId === companyId);
@@ -380,12 +629,64 @@ async function startServer(): Promise<void> {
       supervisors: companySupervisors,
       announcements: companyAnnouncements,
       invoices: db.invoices.filter((i) => i.companyId === companyId),
+      smsTransactions: db.smsTransactions.filter((s) => s.companyId === companyId).slice(0, 50),
+      sosAlerts: sortSosAlertsByUrgency(
+        db.sosAlerts.filter((a) => a.companyId === companyId),
+      ).slice(0, 50),
+      smsGatewayConfigured: Boolean(
+        process.env.SASUSYNC_API_KEY?.trim() && process.env.SASUSYNC_SENDER_ID?.trim(),
+      ),
     });
+  });
+
+  app.get('/api/company/sms-logs', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+    const db = dbStore.read();
+    const companyId = req.authUser!.companyId ?? '';
+    res.json({
+      smsTransactions: db.smsTransactions.filter((s) => s.companyId === companyId).slice(0, 100),
+      smsGatewayConfigured: Boolean(
+        process.env.SASUSYNC_API_KEY?.trim() && process.env.SASUSYNC_SENDER_ID?.trim(),
+      ),
+    });
+  });
+
+  app.post('/api/company/sms/status/:taskId', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+    const taskId = String(req.params.taskId || '').trim();
+    if (!taskId) {
+      res.status(400).json({ error: 'Task ID is required' });
+      return;
+    }
+    const companyId = req.authUser!.companyId ?? '';
+    const existingTx = dbStore
+      .read()
+      .smsTransactions.find((s) => s.companyId === companyId && s.taskId === taskId);
+    if (!existingTx) {
+      res.status(404).json({ error: 'SMS transaction not found for this company' });
+      return;
+    }
+    const apiKey = process.env.SASUSYNC_API_KEY?.trim();
+    if (!apiKey) {
+      res.status(503).json({ error: 'SasuSync API key is not configured on the server.' });
+      return;
+    }
+    const baseUrl = (process.env.SASUSYNC_BASE_URL || 'https://sms.sasusync.com').replace(/\/$/, '');
+    const providerRes = await fetch(`${baseUrl}/api/v1/status/${encodeURIComponent(taskId)}`, {
+      method: 'GET',
+      headers: { 'X-API-Key': apiKey },
+    });
+    const text = await providerRes.text();
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      payload = { raw: text };
+    }
+    res.status(providerRes.status).json({ statusPayload: payload, transaction: existingTx });
   });
 
   app.get('/api/company/live-map', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
     const db = dbStore.read();
-    const companyId = req.authUser!.companyId ?? 'comp-default';
+    const companyId = req.authUser!.companyId ?? '';
     const companyGuards = db.guards.filter((g) => g.companyId === companyId);
     const companyLocations = db.locations.filter((l) => l.companyId === companyId);
     const search = String(req.query.search ?? '');
@@ -398,7 +699,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/company/supervisors', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.post('/api/company/supervisors', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
     const { name, email, phone } = req.body as {
       name?: string;
       email?: string;
@@ -408,23 +709,58 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Supervisor full name and valid email address are required' });
       return;
     }
-    const companyId = req.authUser!.companyId ?? 'comp-default';
-    const created = dbStore.mutate((db) => {
+    if (!isValidSmsPhoneNumber(phone)) {
+      res.status(400).json({ error: 'Valid supervisor phone number is required for SMS alerts' });
+      return;
+    }
+    const companyId = req.authUser!.companyId ?? '';
+    const companyName = req.authUser!.companyName ?? 'Sentinel GuardOps';
+    const normalizedEmail = email.trim().toLowerCase();
+    const normalizedPhone = normalizePhoneForSms(phone!);
+    const tempPassword = generateTemporaryPasscode();
+
+    const outcome = dbStore.mutate((db) => {
+      if (db.users.some((u) => u.email.toLowerCase() === normalizedEmail)) {
+        return { error: 'An account with this email already exists', status: 409 as const };
+      }
       const nextNum = db.supervisors.length + 1;
+      const empId = `SUP-${String(nextNum).padStart(3, '0')}`;
+      const supId = `sup-${Date.now()}`;
       const newSup = {
-        id: `sup-${Date.now()}`,
+        id: supId,
         companyId,
         name: name.trim(),
-        employeeId: `SUP-${String(nextNum).padStart(3, '0')}`,
-        email: email.trim().toLowerCase(),
-        phone: phone?.trim() || '',
-        avatar: '/src/assets/images/avatar_supervisor_marcus_1795080332764.jpg',
+        employeeId: empId,
+        email: normalizedEmail,
+        phone: normalizedPhone,
+        avatar: '',
         assignedLocations: [],
         assignedGuardsCount: 0,
         avgResponseMinutes: 0,
         status: 'Active' as const,
       };
       db.supervisors.unshift(newSup);
+      db.users.push({
+        id: supId,
+        name: newSup.name,
+        email: normalizedEmail,
+        passwordHash: hashPassword(tempPassword),
+        role: 'supervisor',
+        companyId,
+        companyName,
+        employeeId: empId,
+        initials: makeUserInitials(newSup.name),
+        title: 'Regional Supervisor',
+      });
+      db.platformUsers.unshift({
+        id: `pu-${Date.now()}`,
+        name: newSup.name,
+        email: normalizedEmail,
+        role: 'supervisor',
+        companyName,
+        status: 'Active',
+        lastLogin: 'Invited via SMS',
+      });
       db.activities.unshift({
         id: `act-${Date.now()}`,
         companyId,
@@ -436,15 +772,38 @@ async function startServer(): Promise<void> {
         statusLabel: 'Active',
         tone: 'blue',
       });
-      return newSup;
+      return { supervisor: newSup };
     });
+
+    if ('error' in outcome) {
+      res.status(outcome.status ?? 400).json({ error: outcome.error });
+      return;
+    }
+
+    const created = outcome.supervisor;
+    const loginUrl = resolveAppLoginUrl(req);
+    const smsDispatch = await dispatchRealTimeSms({
+      companyId,
+      recipientName: created.name,
+      recipientRole: 'supervisor',
+      to: created.phone,
+      category: 'supervisor_registration',
+      message: `${companyName}: Welcome ${created.name}! You are registered as Regional Supervisor (${created.employeeId}). Sign in at ${loginUrl} | Email: ${created.email} | Temp Password: ${tempPassword}`,
+      messagePreview: `${companyName}: Welcome ${created.name} (${created.employeeId}). Sign in Email: ${created.email} | Temp Password: [SENT VIA SMS]`,
+    });
+
     broadcastEvent('guard:created', created);
-    res.status(201).json({ supervisor: created });
+    res.status(201).json({
+      supervisor: created,
+      smsDispatch,
+      credentials: { email: created.email, tempPassword },
+    });
   });
 
-  app.post('/api/company/guards', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
-    const { name, phone, locationId, postName, shiftType } = req.body as {
+  app.post('/api/company/guards', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+    const { name, email, phone, locationId, postName, shiftType } = req.body as {
       name?: string;
+      email?: string;
       phone?: string;
       locationId?: string;
       postName?: string;
@@ -454,27 +813,43 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Guard full name is required' });
       return;
     }
-    const companyId = req.authUser!.companyId ?? 'comp-default';
+    if (!isValidSmsPhoneNumber(phone)) {
+      res.status(400).json({ error: 'Valid guard phone number is required for SMS dispatch' });
+      return;
+    }
+    const companyId = req.authUser!.companyId ?? '';
+    const companyName = req.authUser!.companyName ?? 'Sentinel GuardOps';
+    const normalizedPhone = normalizePhoneForSms(phone!);
+    const tempPassword = generateTemporaryPasscode();
+
     const result = dbStore.mutate((db) => {
       const companyLocations = db.locations.filter((l) => l.companyId === companyId);
       const loc = companyLocations.find((l) => l.id === locationId) ?? companyLocations[0];
       if (!loc) {
-        return { error: 'Please create a security location or client station before deploying a guard.' };
+        return { error: 'Please create a security location or client station before deploying a guard.', status: 400 as const };
       }
       const nextNum = 1001 + db.guards.length;
+      const empId = `GRD-${nextNum}`;
+      const guardEmail =
+        email?.trim().toLowerCase() ||
+        `${empId.toLowerCase()}.${Date.now().toString().slice(-4)}@sentinelguardops.com`;
+      if (db.users.some((u) => u.email.toLowerCase() === guardEmail)) {
+        return { error: 'An account with this guard email already exists', status: 409 as const };
+      }
       const shiftWin =
         shiftType === 'Night'
           ? '10:00 PM - 06:00 AM'
           : shiftType === 'Evening'
             ? '02:00 PM - 10:00 PM'
             : '06:00 AM - 02:00 PM';
+      const guardId = `grd-${Date.now()}`;
       const newGuard: GuardRecord = {
-        id: `grd-${Date.now()}`,
+        id: guardId,
         companyId,
         name: name.trim(),
-        employeeId: `GRD-${nextNum}`,
-        avatar: '/src/assets/images/avatar_guard_david_1795080333403.jpg',
-        phone: phone?.trim() || '',
+        employeeId: empId,
+        avatar: '',
+        phone: normalizedPhone,
         status: 'On Duty',
         trackingState: 'On Duty',
         locationId: loc.id,
@@ -486,13 +861,42 @@ async function startServer(): Promise<void> {
         shiftWindow: shiftWin,
         shiftStartTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         lastActivity: 'Assigned & checked in',
-        lastGpsUpdate: 'Just now',
-        gpsAccuracyMeters: 5,
+        lastGpsUpdate: loc.latitude !== undefined && loc.longitude !== undefined ? 'Station post' : 'Awaiting GPS',
+        gpsAccuracyMeters: loc.latitude !== undefined && loc.longitude !== undefined ? 15 : 0,
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        gpsSource: loc.latitude !== undefined && loc.longitude !== undefined ? 'station' : 'none',
+        lastGpsIso: loc.latitude !== undefined && loc.longitude !== undefined ? new Date().toISOString() : null,
         mapX: loc.mapX,
         mapY: loc.mapY,
         attendanceScore: 100,
       };
       db.guards.unshift(newGuard);
+      db.users.push({
+        id: guardId,
+        name: newGuard.name,
+        email: guardEmail,
+        passwordHash: hashPassword(tempPassword),
+        role: 'guard',
+        companyId,
+        companyName,
+        employeeId: empId,
+        initials: makeUserInitials(newGuard.name),
+        title: 'Security Officer',
+        assignedPostId: loc.id,
+        assignedPostName: `${loc.name} — ${newGuard.postName}`,
+        supervisorId: loc.supervisorId,
+        supervisorName: loc.supervisorName || 'Unassigned',
+      });
+      db.platformUsers.unshift({
+        id: `pu-${Date.now()}`,
+        name: newGuard.name,
+        email: guardEmail,
+        role: 'guard',
+        companyName,
+        status: 'Active',
+        lastLogin: 'Invited via SMS',
+      });
 
       const guardsAtLoc = db.guards.filter((g) => g.locationId === loc.id);
       loc.assignedGuardsCount = guardsAtLoc.length;
@@ -519,31 +923,52 @@ async function startServer(): Promise<void> {
         statusLabel: 'Assigned',
         tone: 'emerald',
       });
-      return { guard: newGuard };
+      return { guard: newGuard, guardEmail };
     });
 
     if ('error' in result) {
-      res.status(400).json({ error: result.error });
+      res.status(result.status ?? 400).json({ error: result.error });
       return;
     }
 
+    const loginUrl = resolveAppLoginUrl(req);
+    const smsDispatch = await dispatchRealTimeSms({
+      companyId,
+      recipientName: result.guard.name,
+      recipientRole: 'guard',
+      to: result.guard.phone,
+      category: 'guard_registration',
+      message: `${companyName}: Welcome ${result.guard.name} (${result.guard.employeeId})! Assigned to ${result.guard.locationName} (${result.guard.postName}, ${result.guard.shiftType} Shift). Supervisor: ${result.guard.supervisorName}. Sign in at ${loginUrl} | Email: ${result.guardEmail} | Temp Password: ${tempPassword}`,
+      messagePreview: `${companyName}: Guard ${result.guard.name} (${result.guard.employeeId}) deployed to ${result.guard.locationName}. Email: ${result.guardEmail} | Temp Password: [SENT VIA SMS]`,
+    });
+
     broadcastEvent('guard:created', result.guard);
-    res.status(201).json({ guard: result.guard });
+    res.status(201).json({
+      guard: result.guard,
+      smsDispatch,
+      credentials: { email: result.guardEmail, tempPassword },
+    });
   });
 
-  app.post('/api/company/locations', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
-    const { name, clientId, address, zone, supervisorId } = req.body as {
+  app.post('/api/company/locations', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+    const { name, clientId, address, zone, supervisorId, latitude, longitude } = req.body as {
       name?: string;
       clientId?: string;
       address?: string;
       zone?: string;
       supervisorId?: string;
+      latitude?: number;
+      longitude?: number;
     };
     if (!name || !address) {
       res.status(400).json({ error: 'Location name and address are required' });
       return;
     }
-    const companyId = req.authUser!.companyId ?? 'comp-default';
+    const explicitCoords = parseCoordinatePair(latitude, longitude);
+    const geocoded = explicitCoords ? null : await geocodeAddress(address);
+    const coords = explicitCoords ?? (geocoded ? { latitude: geocoded.latitude, longitude: geocoded.longitude } : null);
+
+    const companyId = req.authUser!.companyId ?? '';
     const created = dbStore.mutate((db) => {
       const client = db.clients.find((c) => c.id === clientId && c.companyId === companyId);
       const sup = db.supervisors.find((s) => s.id === supervisorId && s.companyId === companyId);
@@ -566,6 +991,9 @@ async function startServer(): Promise<void> {
         status: 'Active',
         mapX: 32 + ((companyLocations.length * 13) % 46),
         mapY: 30 + ((companyLocations.length * 17) % 45),
+        latitude: coords?.latitude,
+        longitude: coords?.longitude,
+        formattedAddress: geocoded?.formattedAddress,
       };
       db.locations.unshift(newLoc);
       if (sup && !sup.assignedLocations.includes(newLoc.name)) {
@@ -592,7 +1020,52 @@ async function startServer(): Promise<void> {
     res.status(201).json({ location: created });
   });
 
-  app.post('/api/company/clients', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.post('/api/company/locations/:id/coordinates', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+    const locationId = req.params.id;
+    const coords = parseCoordinatePair(
+      (req.body as { latitude?: unknown }).latitude,
+      (req.body as { longitude?: unknown }).longitude,
+    );
+    if (!coords) {
+      res.status(400).json({ error: 'Valid latitude and longitude coordinates are required' });
+      return;
+    }
+
+    const companyId = req.authUser!.companyId ?? '';
+    const result = dbStore.mutate((db) => {
+      const loc = db.locations.find((l) => l.id === locationId && l.companyId === companyId);
+      if (!loc) return null;
+      loc.latitude = coords.latitude;
+      loc.longitude = coords.longitude;
+
+      const updatedGuards: GuardRecord[] = [];
+      for (const g of db.guards) {
+        if (g.locationId === loc.id && g.gpsSource !== 'device') {
+          g.latitude = coords.latitude;
+          g.longitude = coords.longitude;
+          g.gpsSource = 'station';
+          g.lastGpsUpdate = 'Station pinned';
+          g.lastGpsIso = new Date().toISOString();
+          updatedGuards.push(g);
+        }
+      }
+
+      return { location: loc, updatedGuards };
+    });
+
+    if (!result) {
+      res.status(404).json({ error: 'Location not found' });
+      return;
+    }
+
+    broadcastEvent('location:updated', result.location);
+    for (const guard of result.updatedGuards) {
+      broadcastEvent('guard:location', guard);
+    }
+    res.json(result);
+  });
+
+  app.post('/api/company/clients', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
     const body = req.body as {
       clientName?: string;
       industry?: string;
@@ -610,6 +1083,8 @@ async function startServer(): Promise<void> {
       contractStartDate?: string;
       serviceNotes?: string;
       status?: 'Active' | 'Onboarding' | 'Renewing';
+      latitude?: number;
+      longitude?: number;
     };
 
     const validation = validateClientOnboardingInput({
@@ -626,9 +1101,14 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const explicitCoords = parseCoordinatePair(body.latitude, body.longitude);
+    const geocoded = explicitCoords ? null : await geocodeAddress(body.stationAddress!);
+    const coords = explicitCoords ?? (geocoded ? { latitude: geocoded.latitude, longitude: geocoded.longitude } : null);
+
     const monthlyPrice = Number(body.monthlyPrice);
     const reqGuards = Math.max(1, Number(body.requiredGuards) || 1);
-    const companyId = req.authUser?.companyId ?? 'comp-acme';
+    const companyId = req.authUser?.companyId ?? '';
+    const companyName = req.authUser?.companyName ?? 'Sentinel GuardOps';
 
     const { client, location } = dbStore.mutate((db) => {
       const now = Date.now();
@@ -639,7 +1119,7 @@ async function startServer(): Promise<void> {
         industry: body.industry?.trim() || 'Commercial Security',
         contactName: body.contactName!.trim(),
         contactEmail: body.contactEmail!.trim().toLowerCase(),
-        contactPhone: body.contactPhone!.trim(),
+        contactPhone: normalizePhoneForSms(body.contactPhone!),
         activeSites: 1,
         contractValueMonthly: monthlyPrice,
         status: body.status ?? 'Onboarding',
@@ -674,6 +1154,9 @@ async function startServer(): Promise<void> {
         status: 'Active',
         mapX: 36 + (db.locations.length % 40),
         mapY: 32 + ((db.locations.length * 7) % 45),
+        latitude: coords?.latitude,
+        longitude: coords?.longitude,
+        formattedAddress: geocoded?.formattedAddress,
         monthlyFee: monthlyPrice,
         requiredGuards: reqGuards,
         shiftCoverage: body.shiftCoverage?.trim() || '24/7 Coverage',
@@ -703,13 +1186,24 @@ async function startServer(): Promise<void> {
       return { client: newClient, location: newLocation };
     });
 
+    const smsDispatch = await dispatchRealTimeSms({
+      companyId,
+      recipientName: client.contactName,
+      recipientRole: 'client',
+      to: client.contactPhone,
+      category: 'client_registration',
+      message: `${companyName}: Dear ${client.contactName}, ${client.name} has been registered successfully. Station: ${location.name} (${location.address}). Plan: GHS ${client.contractValueMonthly.toLocaleString()}/${client.billingCycle ?? 'Monthly'}. We will notify you once your guard & supervisor are assigned.`,
+    });
+
     broadcastEvent('client:created', client);
     broadcastEvent('location:created', location);
-    res.status(201).json({ client, location });
+    res.status(201).json({ client, location, smsDispatch });
   });
 
-  app.post('/api/company/stations/:id/assign', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.post('/api/company/stations/:id/assign', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
     const locationId = req.params.id;
+    const companyId = req.authUser!.companyId ?? '';
+    const companyName = req.authUser!.companyName ?? 'Sentinel GuardOps';
     const body = req.body as {
       supervisorMode?: 'existing' | 'new';
       supervisorId?: string;
@@ -729,9 +1223,11 @@ async function startServer(): Promise<void> {
       supervisorMode: body.supervisorMode ?? 'existing',
       supervisorId: body.supervisorId,
       newSupervisorName: body.newSupervisorName,
+      newSupervisorPhone: body.newSupervisorPhone,
       guardMode: body.guardMode ?? 'existing',
       guardId: body.guardId,
       newGuardName: body.newGuardName,
+      newGuardPhone: body.newGuardPhone,
       shiftType: body.shiftType ?? 'Day',
     });
     if (!validation.valid) {
@@ -739,32 +1235,64 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const newSupTempPass = (body.supervisorMode ?? 'existing') === 'new' ? generateTemporaryPasscode() : null;
+    const newGuardTempPass = (body.guardMode ?? 'existing') === 'new' ? generateTemporaryPasscode() : null;
+
     const result = dbStore.mutate((db) => {
-      const loc = db.locations.find((l) => l.id === locationId);
+      const loc = db.locations.find((l) => l.id === locationId && l.companyId === companyId);
       if (!loc) return { error: 'Station not found', status: 404 as const };
 
       let sup = (body.supervisorMode ?? 'existing') === 'existing'
-        ? db.supervisors.find((s) => s.id === body.supervisorId)
+        ? db.supervisors.find((s) => s.id === body.supervisorId && s.companyId === companyId)
         : undefined;
 
+      let createdSupervisor = false;
       if ((body.supervisorMode ?? 'existing') === 'new') {
         const nextSupNum = db.supervisors.length + 1;
+        const empId = `SUP-${String(nextSupNum).padStart(3, '0')}`;
+        const supEmail =
+          body.newSupervisorEmail?.trim().toLowerCase() ||
+          `${empId.toLowerCase()}.${Date.now().toString().slice(-4)}@sentinelguardops.com`;
+        if (db.users.some((u) => u.email.toLowerCase() === supEmail)) {
+          return { error: 'A user account with this supervisor email already exists', status: 409 as const };
+        }
+        const supId = `sup-${Date.now()}`;
         sup = {
-          id: `sup-${Date.now()}`,
+          id: supId,
           companyId: loc.companyId,
           name: body.newSupervisorName!.trim(),
-          employeeId: `SUP-${String(nextSupNum).padStart(3, '0')}`,
-          email:
-            body.newSupervisorEmail?.trim().toLowerCase() ||
-            `${body.newSupervisorName!.trim().toLowerCase().replace(/[^a-z0-9]+/g, '.')}@sentinelguardops.com`,
-          phone: body.newSupervisorPhone?.trim() || '',
-          avatar: '/src/assets/images/avatar_supervisor_marcus_1795080332764.jpg',
+          employeeId: empId,
+          email: supEmail,
+          phone: normalizePhoneForSms(body.newSupervisorPhone!),
+          avatar: '',
           assignedLocations: [],
           assignedGuardsCount: 0,
           avgResponseMinutes: 0,
           status: 'Active',
         };
         db.supervisors.unshift(sup);
+        db.users.push({
+          id: supId,
+          name: sup.name,
+          email: supEmail,
+          passwordHash: hashPassword(newSupTempPass!),
+          role: 'supervisor',
+          companyId: loc.companyId,
+          companyName,
+          employeeId: empId,
+          initials: makeUserInitials(sup.name),
+          title: 'Regional Supervisor',
+        });
+        db.platformUsers.unshift({
+          id: `pu-${Date.now()}`,
+          name: sup.name,
+          email: supEmail,
+          role: 'supervisor',
+          companyName,
+          status: 'Active',
+          lastLogin: 'Invited via SMS',
+        });
+        createdSupervisor = true;
       }
 
       if (!sup) return { error: 'Supervisor not found', status: 404 as const };
@@ -790,15 +1318,20 @@ async function startServer(): Promise<void> {
       }
 
       let assignedGuard: GuardRecord;
+      let createdGuard = false;
+      let createdGuardEmail: string | undefined;
       if ((body.guardMode ?? 'existing') === 'new') {
         const nextNum = 1001 + db.guards.length;
+        const empId = `GRD-${nextNum}`;
+        const guardEmail = `${empId.toLowerCase()}.${Date.now().toString().slice(-4)}@sentinelguardops.com`;
+        const guardId = `grd-${Date.now()}`;
         assignedGuard = {
-          id: `grd-${Date.now()}`,
+          id: guardId,
           companyId: loc.companyId,
           name: body.newGuardName!.trim(),
-          employeeId: `GRD-${nextNum}`,
-          avatar: '/src/assets/images/avatar_guard_david_1795080333403.jpg',
-          phone: body.newGuardPhone?.trim() || '',
+          employeeId: empId,
+          avatar: '',
+          phone: normalizePhoneForSms(body.newGuardPhone!),
           status: 'On Duty',
           trackingState: 'On Duty',
           locationId: loc.id,
@@ -810,15 +1343,46 @@ async function startServer(): Promise<void> {
           shiftWindow: shiftWin,
           shiftStartTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           lastActivity: `Assigned to ${loc.name}`,
-          lastGpsUpdate: 'Just now',
-          gpsAccuracyMeters: 5,
+          lastGpsUpdate: loc.latitude !== undefined && loc.longitude !== undefined ? 'Station post' : 'Awaiting GPS',
+          gpsAccuracyMeters: loc.latitude !== undefined && loc.longitude !== undefined ? 15 : 0,
+          latitude: loc.latitude,
+          longitude: loc.longitude,
+          gpsSource: loc.latitude !== undefined && loc.longitude !== undefined ? 'station' : 'none',
+          lastGpsIso: loc.latitude !== undefined && loc.longitude !== undefined ? new Date().toISOString() : null,
           mapX: loc.mapX,
           mapY: loc.mapY,
           attendanceScore: 100,
         };
         db.guards.unshift(assignedGuard);
+        db.users.push({
+          id: guardId,
+          name: assignedGuard.name,
+          email: guardEmail,
+          passwordHash: hashPassword(newGuardTempPass!),
+          role: 'guard',
+          companyId: loc.companyId,
+          companyName,
+          employeeId: empId,
+          initials: makeUserInitials(assignedGuard.name),
+          title: 'Security Officer',
+          assignedPostId: loc.id,
+          assignedPostName: `${loc.name} — ${assignedGuard.postName}`,
+          supervisorId: sup.id,
+          supervisorName: sup.name,
+        });
+        db.platformUsers.unshift({
+          id: `pu-${Date.now() + 1}`,
+          name: assignedGuard.name,
+          email: guardEmail,
+          role: 'guard',
+          companyName,
+          status: 'Active',
+          lastLogin: 'Invited via SMS',
+        });
+        createdGuard = true;
+        createdGuardEmail = guardEmail;
       } else {
-        const existing = db.guards.find((g) => g.id === body.guardId);
+        const existing = db.guards.find((g) => g.id === body.guardId && g.companyId === companyId);
         if (!existing) return { error: 'Selected guard not found', status: 404 as const };
         existing.locationId = loc.id;
         existing.locationName = loc.name;
@@ -830,6 +1394,12 @@ async function startServer(): Promise<void> {
         existing.lastActivity = `Reassigned to ${loc.name}`;
         existing.mapX = loc.mapX;
         existing.mapY = loc.mapY;
+        if (existing.gpsSource !== 'device') {
+          existing.latitude = loc.latitude;
+          existing.longitude = loc.longitude;
+          existing.gpsSource =
+            loc.latitude !== undefined && loc.longitude !== undefined ? 'station' : 'none';
+        }
         assignedGuard = existing;
       }
 
@@ -897,7 +1467,16 @@ async function startServer(): Promise<void> {
         tone: 'success',
       });
 
-      return { location: loc, supervisor: sup, guard: assignedGuard, schedule: newSchedule };
+      return {
+        location: loc,
+        supervisor: sup,
+        guard: assignedGuard,
+        schedule: newSchedule,
+        parentClient,
+        createdSupervisor,
+        createdGuard,
+        createdGuardEmail,
+      };
     });
 
     if ('error' in result) {
@@ -905,14 +1484,80 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const loginUrl = resolveAppLoginUrl(req);
+    const smsPromises: Array<Promise<SmsTransactionRecord>> = [];
+
+    if (result.parentClient && isValidSmsPhoneNumber(result.parentClient.contactPhone)) {
+      smsPromises.push(
+        dispatchRealTimeSms({
+          companyId,
+          recipientName: result.parentClient.contactName,
+          recipientRole: 'client',
+          to: result.parentClient.contactPhone,
+          category: 'station_assignment',
+          message: `${companyName}: Team assigned to ${result.location.name} (${result.guard.postName}, ${result.guard.shiftType} Shift). Guard: ${result.guard.name} (${result.guard.phone || 'On file'}). Supervisor: ${result.supervisor.name} (${result.supervisor.phone || 'On file'}).`,
+        }),
+      );
+    }
+
+    if (isValidSmsPhoneNumber(result.supervisor.phone)) {
+      const supMsg = result.createdSupervisor
+        ? `${companyName}: Welcome ${result.supervisor.name} (${result.supervisor.employeeId})! Assigned to oversee ${result.location.name} (${result.location.clientName}) with Guard ${result.guard.name} (${result.guard.phone || 'N/A'}). Sign in at ${loginUrl} | Email: ${result.supervisor.email} | Temp Password: ${newSupTempPass}`
+        : `${companyName}: Station assignment — oversee ${result.location.name} (${result.location.address}) with Guard ${result.guard.name} (${result.guard.phone || 'N/A'}) for ${result.guard.shiftType} Shift.`;
+      const supPreview = result.createdSupervisor
+        ? `${companyName}: Welcome ${result.supervisor.name} (${result.supervisor.employeeId}) overseeing ${result.location.name}. Email: ${result.supervisor.email} | Temp Password: [SENT VIA SMS]`
+        : supMsg;
+
+      smsPromises.push(
+        dispatchRealTimeSms({
+          companyId,
+          recipientName: result.supervisor.name,
+          recipientRole: 'supervisor',
+          to: result.supervisor.phone,
+          category: result.createdSupervisor ? 'supervisor_registration' : 'station_assignment',
+          message: supMsg,
+          messagePreview: supPreview,
+        }),
+      );
+    }
+
+    if (isValidSmsPhoneNumber(result.guard.phone)) {
+      const grdMsg = result.createdGuard
+        ? `${companyName}: Welcome ${result.guard.name} (${result.guard.employeeId})! Deployed to ${result.location.name} (${result.guard.postName}, ${result.guard.shiftType} Shift ${result.guard.shiftWindow}). Supervisor: ${result.supervisor.name} (${result.supervisor.phone || 'N/A'}). Sign in at ${loginUrl} | Email: ${result.createdGuardEmail} | Temp Password: ${newGuardTempPass}`
+        : `${companyName}: Post assignment — ${result.location.name} (${result.guard.postName}), ${result.guard.shiftType} Shift (${result.guard.shiftWindow}). Supervisor: ${result.supervisor.name} (${result.supervisor.phone || 'N/A'}).`;
+      const grdPreview = result.createdGuard
+        ? `${companyName}: Guard ${result.guard.name} (${result.guard.employeeId}) deployed to ${result.location.name}. Email: ${result.createdGuardEmail} | Temp Password: [SENT VIA SMS]`
+        : grdMsg;
+
+      smsPromises.push(
+        dispatchRealTimeSms({
+          companyId,
+          recipientName: result.guard.name,
+          recipientRole: 'guard',
+          to: result.guard.phone,
+          category: result.createdGuard ? 'guard_registration' : 'station_assignment',
+          message: grdMsg,
+          messagePreview: grdPreview,
+        }),
+      );
+    }
+
+    const smsDispatches = await Promise.all(smsPromises);
+
     broadcastEvent('location:assigned', result.location);
     broadcastEvent('guard:updated', result.guard);
     broadcastEvent('schedule:created', result.schedule);
-    res.json(result);
+    res.json({
+      location: result.location,
+      supervisor: result.supervisor,
+      guard: result.guard,
+      schedule: result.schedule,
+      smsDispatches,
+    });
   });
 
   app.post('/api/company/reports/:id/verify', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
-    const companyId = req.authUser!.companyId ?? 'comp-default';
+    const companyId = req.authUser!.companyId ?? '';
     const report = dbStore.mutate((db) => {
       const target = db.shiftReports.find((r) => r.id === req.params.id && r.companyId === companyId);
       if (!target) return null;
@@ -945,7 +1590,7 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Status is required' });
       return;
     }
-    const companyId = req.authUser!.companyId ?? 'comp-default';
+    const companyId = req.authUser!.companyId ?? '';
     const updated = dbStore.mutate((db) => {
       const inc = db.incidents.find((i) => i.id === req.params.id && i.companyId === companyId);
       if (!inc) return null;
@@ -971,6 +1616,102 @@ async function startServer(): Promise<void> {
     res.json({ incident: updated });
   });
 
+  app.post('/api/company/sos/:id/acknowledge', requireAuth, requireRole(['company', 'supervisor']), (req: AuthedRequest, res) => {
+    const companyId = req.authUser!.companyId ?? '';
+    const actorRole = req.authUser!.role;
+    const actorId = req.authUser!.id;
+    const actorName = req.authUser!.name;
+    const nowIso = new Date().toISOString();
+
+    const updated = dbStore.mutate((db) => {
+      const alert = db.sosAlerts.find((a) => a.id === req.params.id && a.companyId === companyId);
+      if (!alert) return null;
+      if (actorRole === 'supervisor' && alert.supervisorId !== actorId) {
+        return 'forbidden' as const;
+      }
+      if (alert.status === 'Resolved') {
+        return alert;
+      }
+      alert.status = 'Acknowledged';
+      alert.acknowledgedAt = alert.acknowledgedAt ?? nowIso;
+      alert.acknowledgedBy = alert.acknowledgedBy ?? actorName;
+
+      db.activities.unshift({
+        id: `act-${Date.now()}`,
+        companyId,
+        scope: 'company',
+        type: 'sos',
+        message: `${actorName} acknowledged SOS panic alert for ${alert.guardName} at ${alert.locationName}`,
+        timeAgo: 'Just now',
+        createdAt: nowIso,
+        statusLabel: 'Acknowledged',
+        tone: 'amber',
+      });
+      return alert;
+    });
+
+    if (updated === 'forbidden') {
+      res.status(403).json({ error: 'Forbidden: alert belongs to another supervisor' });
+      return;
+    }
+    if (!updated) {
+      res.status(404).json({ error: 'SOS alert not found' });
+      return;
+    }
+    broadcastEvent('sos:updated', updated);
+    res.json({ alert: updated });
+  });
+
+  app.post('/api/company/sos/:id/resolve', requireAuth, requireRole(['company', 'supervisor']), (req: AuthedRequest, res) => {
+    const companyId = req.authUser!.companyId ?? '';
+    const actorRole = req.authUser!.role;
+    const actorId = req.authUser!.id;
+    const actorName = req.authUser!.name;
+    const nowIso = new Date().toISOString();
+
+    const updated = dbStore.mutate((db) => {
+      const alert = db.sosAlerts.find((a) => a.id === req.params.id && a.companyId === companyId);
+      if (!alert) return null;
+      if (actorRole === 'supervisor' && alert.supervisorId !== actorId) {
+        return 'forbidden' as const;
+      }
+      alert.status = 'Resolved';
+      alert.acknowledgedAt = alert.acknowledgedAt ?? nowIso;
+      alert.acknowledgedBy = alert.acknowledgedBy ?? actorName;
+      alert.resolvedAt = nowIso;
+      alert.resolvedBy = actorName;
+
+      const guard = db.guards.find((g) => g.id === alert.guardId && g.companyId === companyId);
+      if (guard && guard.lastActivity === 'SOS PANIC ALERT') {
+        guard.lastActivity = 'SOS cleared by command';
+      }
+
+      db.activities.unshift({
+        id: `act-${Date.now()}`,
+        companyId,
+        scope: 'company',
+        type: 'sos',
+        message: `${actorName} resolved SOS panic alert for ${alert.guardName} (${alert.locationName})`,
+        timeAgo: 'Just now',
+        createdAt: nowIso,
+        statusLabel: 'Resolved',
+        tone: 'emerald',
+      });
+      return alert;
+    });
+
+    if (updated === 'forbidden') {
+      res.status(403).json({ error: 'Forbidden: alert belongs to another supervisor' });
+      return;
+    }
+    if (!updated) {
+      res.status(404).json({ error: 'SOS alert not found' });
+      return;
+    }
+    broadcastEvent('sos:updated', updated);
+    res.json({ alert: updated });
+  });
+
   app.post('/api/announcements', requireAuth, requireRole(['company', 'supervisor']), (req: AuthedRequest, res) => {
     const { title, body, audience, priority } = req.body as {
       title?: string;
@@ -982,7 +1723,7 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Title and announcement message are required' });
       return;
     }
-    const companyId = req.authUser!.companyId ?? 'comp-default';
+    const companyId = req.authUser!.companyId ?? '';
     const created = dbStore.mutate((db) => {
       const item = {
         id: `ann-${Date.now()}`,
@@ -1014,7 +1755,7 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Location, shift type, and date are required' });
       return;
     }
-    const companyId = req.authUser!.companyId ?? 'comp-default';
+    const companyId = req.authUser!.companyId ?? '';
     const result = dbStore.mutate((db) => {
       const companyLocations = db.locations.filter((l) => l.companyId === companyId);
       const loc = companyLocations.find((l) => l.id === locationId) ?? companyLocations[0];
@@ -1056,7 +1797,7 @@ async function startServer(): Promise<void> {
   app.get('/api/supervisor/overview', requireAuth, requireRole(['supervisor']), (req: AuthedRequest, res) => {
     const db = dbStore.read();
     const supId = req.authUser!.id;
-    const companyId = req.authUser!.companyId ?? 'comp-default';
+    const companyId = req.authUser!.companyId ?? '';
     const assignedGuards = db.guards.filter((g) => g.supervisorId === supId);
     const assignedLocations = db.locations.filter((l) => l.supervisorId === supId);
     const occurrences = db.occurrences.filter((o) => o.supervisorId === supId);
@@ -1176,13 +1917,14 @@ async function startServer(): Promise<void> {
     const guardId = req.authUser!.id;
     const guard = db.guards.find((g) => g.id === guardId) ?? null;
 
-    if (!guard) {
+      if (!guard) {
       res.json({
         guard: null,
         user: req.authUser,
         companyName: req.authUser!.companyName ?? 'Company Workspace',
         isOnDuty: false,
         shiftStartedIso: null,
+        activeSosAlert: null,
         todayOccurrences: [],
         todayIncidents: [],
         shiftHistory: [],
@@ -1192,6 +1934,8 @@ async function startServer(): Promise<void> {
 
     const isOnDuty = guard.status === 'On Duty';
     const shiftStartedIso = db.guardActiveShiftIso[guard.id] ?? null;
+    const activeSosAlert =
+      db.sosAlerts.find((a) => a.guardId === guard.id && a.status !== 'Resolved') ?? null;
 
     res.json({
       guard,
@@ -1202,6 +1946,7 @@ async function startServer(): Promise<void> {
         'Company Workspace',
       isOnDuty,
       shiftStartedIso,
+      activeSosAlert,
       todayOccurrences: db.occurrences.filter((o) => o.guardId === guard.id),
       todayIncidents: db.incidents.filter((i) => i.guardId === guard.id),
       shiftHistory: db.guardShiftHistory.filter((h) => !h.guardId || h.guardId === guard.id),
@@ -1210,17 +1955,53 @@ async function startServer(): Promise<void> {
 
   app.post('/api/guard/report-duty', requireAuth, requireRole(['guard']), (req: AuthedRequest, res) => {
     const guardId = req.authUser!.id;
+    const body = (req.body ?? {}) as {
+      latitude?: unknown;
+      longitude?: unknown;
+      accuracy?: unknown;
+      heading?: unknown;
+      speed?: unknown;
+    };
+    const deviceCoords = parseCoordinatePair(body.latitude, body.longitude);
+    const accuracyNum = Number(body.accuracy);
+    const headingNum = Number(body.heading);
+    const speedNum = Number(body.speed);
+
     const result = dbStore.mutate((db) => {
       const guard = db.guards.find((g) => g.id === guardId);
       if (!guard) return null;
       const nowIso = new Date().toISOString();
       const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const stationLoc = db.locations.find((l) => l.id === guard.locationId);
+
       guard.status = 'On Duty';
       guard.trackingState = 'On Duty';
       guard.shiftStartTime = timeStr;
       guard.lastActivity = 'Reported on duty';
-      guard.lastGpsUpdate = 'Just now';
-      guard.gpsAccuracyMeters = 5;
+
+      if (deviceCoords) {
+        guard.latitude = deviceCoords.latitude;
+        guard.longitude = deviceCoords.longitude;
+        guard.gpsAccuracyMeters = Number.isFinite(accuracyNum) && accuracyNum > 0 ? Math.round(accuracyNum) : 10;
+        guard.heading = Number.isFinite(headingNum) ? headingNum : null;
+        guard.speedMps = Number.isFinite(speedNum) ? speedNum : null;
+        guard.gpsSource = 'device';
+        guard.lastGpsIso = nowIso;
+        guard.lastGpsUpdate = 'Live GPS';
+      } else if (stationLoc?.latitude !== undefined && stationLoc?.longitude !== undefined) {
+        guard.latitude = stationLoc.latitude;
+        guard.longitude = stationLoc.longitude;
+        guard.gpsAccuracyMeters = 15;
+        guard.heading = null;
+        guard.speedMps = null;
+        guard.gpsSource = 'station';
+        guard.lastGpsIso = nowIso;
+        guard.lastGpsUpdate = 'Station post';
+      } else {
+        guard.gpsSource = 'none';
+        guard.lastGpsUpdate = 'Awaiting GPS';
+      }
+
       db.guardActiveShiftIso[guard.id] = nowIso;
 
       db.attendance.unshift({
@@ -1257,15 +2038,65 @@ async function startServer(): Promise<void> {
       return;
     }
     broadcastEvent('duty:updated', result.guard);
+    if (result.guard.latitude !== undefined && result.guard.longitude !== undefined) {
+      broadcastEvent('guard:location', result.guard);
+    }
     res.json(result);
   });
 
+  app.post('/api/guard/location', requireAuth, requireRole(['guard']), (req: AuthedRequest, res) => {
+    const body = (req.body ?? {}) as {
+      latitude?: unknown;
+      longitude?: unknown;
+      accuracy?: unknown;
+      heading?: unknown;
+      speed?: unknown;
+    };
+    const coords = parseCoordinatePair(body.latitude, body.longitude);
+    if (!coords) {
+      res.status(400).json({ error: 'Valid latitude and longitude coordinates are required' });
+      return;
+    }
+
+    const accuracyNum = Number(body.accuracy);
+    const headingNum = Number(body.heading);
+    const speedNum = Number(body.speed);
+    const guardId = req.authUser!.id;
+    const nowIso = new Date().toISOString();
+
+    const updatedGuard = dbStore.mutate((db) => {
+      const guard = db.guards.find((g) => g.id === guardId);
+      if (!guard) return null;
+      guard.latitude = coords.latitude;
+      guard.longitude = coords.longitude;
+      guard.gpsAccuracyMeters = Number.isFinite(accuracyNum) && accuracyNum > 0 ? Math.round(accuracyNum) : guard.gpsAccuracyMeters || 10;
+      guard.heading = Number.isFinite(headingNum) ? headingNum : null;
+      guard.speedMps = Number.isFinite(speedNum) ? speedNum : null;
+      guard.gpsSource = 'device';
+      guard.lastGpsIso = nowIso;
+      guard.lastGpsUpdate = 'Live GPS';
+      guard.trackingState = 'On Duty';
+      return guard;
+    });
+
+    if (!updatedGuard) {
+      res.status(404).json({ error: 'No guard station assignment found for this account yet.' });
+      return;
+    }
+
+    broadcastEvent('guard:location', updatedGuard);
+    res.json({ guard: updatedGuard });
+  });
+
   app.post('/api/guard/occurrences', requireAuth, requireRole(['guard']), (req: AuthedRequest, res) => {
-    const { category, description, evidenceUrl, evidenceType } = req.body as {
+    const { category, description, evidenceUrl, evidenceType, latitude, longitude, accuracy } = req.body as {
       category?: string;
       description?: string;
       evidenceUrl?: string;
       evidenceType?: 'photo' | 'video';
+      latitude?: unknown;
+      longitude?: unknown;
+      accuracy?: unknown;
     };
     const validation = validateOccurrenceInput({ category, description });
     if (!validation.valid) {
@@ -1273,10 +2104,24 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const deviceCoords = parseCoordinatePair(latitude, longitude);
+    const accuracyNum = Number(accuracy);
     const guardId = req.authUser!.id;
-    const created = dbStore.mutate((db) => {
+    const result = dbStore.mutate((db) => {
       const guard = db.guards.find((g) => g.id === guardId);
       if (!guard) return null;
+      if (deviceCoords) {
+        guard.latitude = deviceCoords.latitude;
+        guard.longitude = deviceCoords.longitude;
+        guard.gpsAccuracyMeters = Number.isFinite(accuracyNum) && accuracyNum > 0 ? Math.round(accuracyNum) : guard.gpsAccuracyMeters;
+        guard.gpsSource = 'device';
+        guard.lastGpsIso = new Date().toISOString();
+        guard.lastGpsUpdate = 'Live GPS';
+      }
+      const coordTag =
+        guard.latitude !== undefined && guard.longitude !== undefined
+          ? ` (${guard.latitude.toFixed(5)}, ${guard.longitude.toFixed(5)})`
+          : '';
       const occ = {
         id: `occ-${Date.now()}`,
         companyId: guard.companyId,
@@ -1290,7 +2135,7 @@ async function startServer(): Promise<void> {
         description: description!.trim(),
         evidenceUrl,
         evidenceType,
-        gpsLabel: `${guard.locationName} · ${guard.postName}`,
+        gpsLabel: `${guard.locationName} · ${guard.postName}${coordTag}`,
         createdAt: 'Just now',
         status: category === 'Suspicious Activity' ? ('Flagged' as const) : ('Logged' as const),
       };
@@ -1307,25 +2152,31 @@ async function startServer(): Promise<void> {
         statusLabel: 'Logged',
         tone: 'blue',
       });
-      return occ;
+      return { occ, guard, coordsUpdated: Boolean(deviceCoords) };
     });
 
-    if (!created) {
+    if (!result) {
       res.status(404).json({ error: 'No guard station assignment found for this account yet.' });
       return;
     }
 
-    broadcastEvent('occurrence:created', created);
-    res.status(201).json({ occurrence: created });
+    if (result.coordsUpdated) {
+      broadcastEvent('guard:location', result.guard);
+    }
+    broadcastEvent('occurrence:created', result.occ);
+    res.status(201).json({ occurrence: result.occ });
   });
 
   app.post('/api/guard/incidents', requireAuth, requireRole(['guard']), (req: AuthedRequest, res) => {
-    const { type, severity, description, locationName, evidenceUrl } = req.body as {
+    const { type, severity, description, locationName, evidenceUrl, latitude, longitude, accuracy } = req.body as {
       type?: string;
       severity?: string;
       description?: string;
       locationName?: string;
       evidenceUrl?: string;
+      latitude?: unknown;
+      longitude?: unknown;
+      accuracy?: unknown;
     };
     const validation = validateIncidentInput({ type, severity, description, locationName });
     if (!validation.valid) {
@@ -1333,10 +2184,20 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const deviceCoords = parseCoordinatePair(latitude, longitude);
+    const accuracyNum = Number(accuracy);
     const guardId = req.authUser!.id;
-    const created = dbStore.mutate((db) => {
+    const result = dbStore.mutate((db) => {
       const guard = db.guards.find((g) => g.id === guardId);
       if (!guard) return null;
+      if (deviceCoords) {
+        guard.latitude = deviceCoords.latitude;
+        guard.longitude = deviceCoords.longitude;
+        guard.gpsAccuracyMeters = Number.isFinite(accuracyNum) && accuracyNum > 0 ? Math.round(accuracyNum) : guard.gpsAccuracyMeters;
+        guard.gpsSource = 'device';
+        guard.lastGpsIso = new Date().toISOString();
+        guard.lastGpsUpdate = 'Live GPS';
+      }
       const inc = {
         id: `inc-${Date.now()}`,
         companyId: guard.companyId,
@@ -1374,16 +2235,201 @@ async function startServer(): Promise<void> {
         read: false,
         tone: severity === 'Critical' ? 'critical' : 'warning',
       });
-      return inc;
+      return { inc, guard, coordsUpdated: Boolean(deviceCoords) };
     });
 
-    if (!created) {
+    if (!result) {
       res.status(404).json({ error: 'No guard station assignment found for this account yet.' });
       return;
     }
 
-    broadcastEvent('incident:created', created);
-    res.status(201).json({ incident: created });
+    if (result.coordsUpdated) {
+      broadcastEvent('guard:location', result.guard);
+    }
+    broadcastEvent('incident:created', result.inc);
+    res.status(201).json({ incident: result.inc });
+  });
+
+  app.post('/api/guard/sos', requireAuth, requireRole(['guard']), async (req: AuthedRequest, res) => {
+    const body = (req.body ?? {}) as {
+      latitude?: unknown;
+      longitude?: unknown;
+      accuracy?: unknown;
+      note?: unknown;
+    };
+    const deviceCoords = parseCoordinatePair(body.latitude, body.longitude);
+    const accuracyNum = Number(body.accuracy);
+    const note = sanitizeSosNote(body.note);
+    const guardId = req.authUser!.id;
+    const nowIso = new Date().toISOString();
+
+    const result = dbStore.mutate((db) => {
+      const guard = db.guards.find((g) => g.id === guardId);
+      if (!guard) return null;
+
+      const stationLoc = db.locations.find((l) => l.id === guard.locationId);
+      const supervisor = db.supervisors.find((s) => s.id === guard.supervisorId);
+      const company = db.companies.find((c) => c.id === guard.companyId);
+
+      let coordSource: SosAlertRecord['coordSource'] = 'none';
+      if (deviceCoords) {
+        guard.latitude = deviceCoords.latitude;
+        guard.longitude = deviceCoords.longitude;
+        guard.gpsAccuracyMeters =
+          Number.isFinite(accuracyNum) && accuracyNum > 0
+            ? Math.round(accuracyNum)
+            : guard.gpsAccuracyMeters || 10;
+        guard.gpsSource = 'device';
+        guard.lastGpsIso = nowIso;
+        guard.lastGpsUpdate = 'SOS Live GPS';
+        guard.trackingState = 'On Duty';
+        coordSource = 'device';
+      } else if (guard.latitude !== undefined && guard.longitude !== undefined) {
+        coordSource = guard.gpsSource === 'device' ? 'device' : 'station';
+      } else if (stationLoc?.latitude !== undefined && stationLoc?.longitude !== undefined) {
+        guard.latitude = stationLoc.latitude;
+        guard.longitude = stationLoc.longitude;
+        guard.gpsSource = 'station';
+        guard.lastGpsIso = nowIso;
+        guard.lastGpsUpdate = 'Station post';
+        coordSource = 'station';
+      }
+
+      guard.lastActivity = 'SOS PANIC ALERT';
+
+      const recentActive = db.sosAlerts.find(
+        (a) =>
+          a.guardId === guard.id &&
+          a.status === 'Active' &&
+          Date.now() - new Date(a.triggeredAt).getTime() < 4000,
+      );
+
+      let alert: SosAlertRecord;
+      if (recentActive) {
+        recentActive.latitude = guard.latitude;
+        recentActive.longitude = guard.longitude;
+        recentActive.accuracyMeters = guard.gpsAccuracyMeters ?? undefined;
+        recentActive.coordSource = coordSource;
+        if (note) recentActive.note = note;
+        alert = recentActive;
+      } else {
+        alert = {
+          id: `sos-${Date.now()}`,
+          companyId: guard.companyId,
+          guardId: guard.id,
+          guardName: guard.name,
+          employeeId: guard.employeeId,
+          guardPhone: guard.phone,
+          locationId: guard.locationId,
+          locationName: guard.locationName,
+          postName: guard.postName,
+          supervisorId: guard.supervisorId,
+          supervisorName: guard.supervisorName,
+          latitude: guard.latitude,
+          longitude: guard.longitude,
+          accuracyMeters: guard.gpsAccuracyMeters ?? undefined,
+          coordSource,
+          note,
+          status: 'Active',
+          triggeredAt: nowIso,
+        };
+        db.sosAlerts.unshift(alert);
+      }
+
+      const coordText =
+        alert.latitude !== undefined && alert.longitude !== undefined
+          ? `GPS ${alert.latitude.toFixed(5)}, ${alert.longitude.toFixed(5)}`
+          : 'GPS unavailable';
+
+      const incident: IncidentRecord = {
+        id: `inc-sos-${Date.now()}`,
+        companyId: guard.companyId,
+        guardId: guard.id,
+        guardName: guard.name,
+        locationId: guard.locationId,
+        locationName: `${guard.locationName} (${guard.postName})`,
+        supervisorId: guard.supervisorId,
+        type: 'SOS Panic Alert',
+        severity: 'Critical',
+        description: note
+          ? `SOS PANIC TRIGGERED (${coordText}): ${note}`
+          : `SOS PANIC TRIGGERED by ${guard.name} at ${guard.locationName} (${coordText}). Immediate backup requested.`,
+        reportedAt: 'Just now',
+        status: 'Escalated',
+      };
+      db.incidents.unshift(incident);
+
+      db.activities.unshift({
+        id: `act-${Date.now()}`,
+        companyId: guard.companyId,
+        scope: 'company',
+        type: 'sos',
+        message: `SOS PANIC ALERT: ${guard.name} at ${guard.locationName} (${coordText})`,
+        timeAgo: 'Just now',
+        createdAt: nowIso,
+        statusLabel: 'SOS Active',
+        tone: 'red',
+      });
+
+      db.notifications.unshift({
+        id: `not-sos-comp-${Date.now()}`,
+        roleTarget: 'company',
+        title: 'SOS PANIC ALERT',
+        message: `${guard.name} (${guard.employeeId}) triggered SOS at ${guard.locationName} · ${coordText}.`,
+        timeAgo: 'Just now',
+        read: false,
+        tone: 'critical',
+      });
+
+      db.notifications.unshift({
+        id: `not-sos-sup-${Date.now() + 1}`,
+        roleTarget: 'supervisor',
+        title: 'SOS PANIC ALERT',
+        message: `${guard.name} triggered SOS at ${guard.locationName} · ${coordText}.`,
+        timeAgo: 'Just now',
+        read: false,
+        tone: 'critical',
+      });
+
+      return {
+        alert,
+        guard,
+        incident,
+        supervisor,
+        companyName: company?.name ?? 'Sentinel GuardOps',
+        coordText,
+      };
+    });
+
+    if (!result) {
+      res.status(404).json({ error: 'No guard station assignment found for this account yet.' });
+      return;
+    }
+
+    if (result.guard.latitude !== undefined && result.guard.longitude !== undefined) {
+      broadcastEvent('guard:location', result.guard);
+    }
+    broadcastEvent('incident:created', result.incident);
+    broadcastEvent('sos:triggered', result.alert);
+
+    let smsDispatch: SmsTransactionRecord | null = null;
+    if (result.supervisor?.phone && isValidSmsPhoneNumber(result.supervisor.phone)) {
+      smsDispatch = await dispatchRealTimeSms({
+        companyId: result.alert.companyId,
+        recipientName: result.supervisor.name,
+        recipientRole: 'supervisor',
+        to: result.supervisor.phone,
+        category: 'sos_alert',
+        message: `EMERGENCY SOS: ${result.alert.guardName} (${result.alert.employeeId}) triggered panic alert at ${result.alert.locationName} (${result.alert.postName}). ${result.coordText}.${note ? ` Note: ${note}` : ''}`,
+      });
+    }
+
+    res.status(201).json({
+      alert: result.alert,
+      guard: result.guard,
+      incident: result.incident,
+      smsDispatch,
+    });
   });
 
   app.post('/api/guard/close-shift', requireAuth, requireRole(['guard']), (req: AuthedRequest, res) => {
@@ -1399,7 +2445,7 @@ async function startServer(): Promise<void> {
     }
 
     const guardId = req.authUser!.id;
-    const createdReport = dbStore.mutate((db) => {
+    const result = dbStore.mutate((db) => {
       const guard = db.guards.find((g) => g.id === guardId);
       if (!guard) return null;
       const endStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -1450,6 +2496,9 @@ async function startServer(): Promise<void> {
       guard.trackingState = 'Location Unavailable';
       guard.lastActivity = 'Shift closed & report submitted';
       guard.shiftStartTime = null;
+      guard.heading = null;
+      guard.speedMps = null;
+      guard.gpsSource = 'none';
       db.guardActiveShiftIso[guard.id] = null;
 
       db.activities.unshift({
@@ -1464,16 +2513,17 @@ async function startServer(): Promise<void> {
         tone: 'amber',
       });
 
-      return report;
+      return { report, guard };
     });
 
-    if (!createdReport) {
+    if (!result) {
       res.status(404).json({ error: 'No guard station assignment found for this account yet.' });
       return;
     }
 
-    broadcastEvent('report:submitted', createdReport);
-    res.status(201).json({ report: createdReport });
+    broadcastEvent('guard:location', result.guard);
+    broadcastEvent('report:submitted', result.report);
+    res.status(201).json({ report: result.report });
   });
 
   // =========================================================================
@@ -1512,8 +2562,10 @@ async function startServer(): Promise<void> {
       smsSummary: {
         creditsUsed: totalSmsSent,
         creditsLimit: totalSmsLimit,
-        messagesSent: totalSmsSent,
-        failedMessages: 0,
+        messagesSent:
+          db.smsTransactions.filter((s) => s.status === 'sent' || s.status === 'queued').length ||
+          totalSmsSent,
+        failedMessages: db.smsTransactions.filter((s) => s.status === 'failed').length,
       },
     });
   });
@@ -1621,7 +2673,7 @@ async function startServer(): Promise<void> {
         action: `Maintenance ${actionType}`,
         target: `${nextConfig.title} (${nextConfig.estimatedDuration})`,
         timestamp,
-        ipAddress: '10.24.18.9',
+        ipAddress: resolveClientIp(req),
       });
 
       return nextConfig;
@@ -1677,7 +2729,7 @@ async function startServer(): Promise<void> {
         action: 'Generated Invoice',
         target: `${inv.id} · ${comp.name}`,
         timestamp: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
-        ipAddress: '10.24.18.9',
+        ipAddress: resolveClientIp(req),
       });
       return inv;
     });
@@ -1719,7 +2771,7 @@ async function startServer(): Promise<void> {
         action: `Invoice Marked ${status}`,
         target: `${inv.id} · ${inv.companyName}`,
         timestamp: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
-        ipAddress: '10.24.18.9',
+        ipAddress: resolveClientIp(req),
       });
       return inv;
     });
@@ -1777,7 +2829,7 @@ async function startServer(): Promise<void> {
         action: `Company ${action}`,
         target: comp.name,
         timestamp: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
-        ipAddress: '10.24.18.9',
+        ipAddress: resolveClientIp(req),
       });
 
       return comp;
@@ -1790,6 +2842,55 @@ async function startServer(): Promise<void> {
 
     broadcastEvent('company:updated', updated);
     res.json({ company: updated });
+  });
+
+  app.delete('/api/admin/companies/:id', requireAuth, requireRole(['admin']), (req: AuthedRequest, res) => {
+    const targetId = req.params.id;
+    const removed = dbStore.mutate((db) => {
+      const comp = db.companies.find((c) => c.id === targetId);
+      if (!comp) return null;
+
+      const companyEmails = new Set(
+        db.users.filter((u) => u.companyId === targetId).map((u) => u.email.toLowerCase()),
+      );
+      const companyGuardIds = new Set(
+        db.guards.filter((g) => g.companyId === targetId).map((g) => g.id),
+      );
+
+      db.companies = db.companies.filter((c) => c.id !== targetId);
+      db.users = db.users.filter((u) => u.companyId !== targetId);
+      db.platformUsers = db.platformUsers.filter(
+        (pu) => pu.companyName !== comp.name && !companyEmails.has(pu.email.toLowerCase()),
+      );
+      db.clients = db.clients.filter((c) => c.companyId !== targetId);
+      db.locations = db.locations.filter((l) => l.companyId !== targetId);
+      db.supervisors = db.supervisors.filter((s) => s.companyId !== targetId);
+      db.guards = db.guards.filter((g) => g.companyId !== targetId);
+      db.schedules = db.schedules.filter((s) => s.companyId !== targetId);
+      db.attendance = db.attendance.filter((a) => a.companyId !== targetId);
+      db.occurrences = db.occurrences.filter((o) => o.companyId !== targetId);
+      db.incidents = db.incidents.filter((i) => i.companyId !== targetId);
+      db.shiftReports = db.shiftReports.filter((r) => r.companyId !== targetId);
+      db.announcements = db.announcements.filter((a) => a.companyId !== targetId);
+      db.invoices = db.invoices.filter((i) => i.companyId !== targetId);
+      db.smsTransactions = db.smsTransactions.filter((s) => s.companyId !== targetId);
+      db.sosAlerts = db.sosAlerts.filter((a) => a.companyId !== targetId);
+      db.activities = db.activities.filter(
+        (a) => a.companyId !== targetId && !a.message.includes(comp.name),
+      );
+      for (const gid of companyGuardIds) {
+        delete db.guardActiveShiftIso[gid];
+      }
+
+      return comp;
+    });
+
+    if (!removed) {
+      res.status(404).json({ error: 'Company not found' });
+      return;
+    }
+
+    res.json({ ok: true, removedCompanyId: removed.id });
   });
 
   app.post('/api/admin/tickets/:id/resolve', requireAuth, requireRole(['admin']), (req, res) => {

@@ -12,8 +12,11 @@ import {
   LogOut,
   MapPin,
   Moon,
+  Navigation,
+  Radio,
   RotateCcw,
   ShieldCheck,
+  Siren,
   Sun,
   User,
   Video,
@@ -21,6 +24,7 @@ import {
 import { BrandLogo } from '../../components/common/BrandLogo';
 import { MotionViewSwitch, ScrollProgressBar } from '../../components/common/ScrollMotion';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { UserAvatar } from '../../components/common/UserAvatar';
 import { LoadingSkeleton } from '../../components/common/EmptyState';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
@@ -41,6 +45,7 @@ import type {
   IncidentSeverity,
   OccurrenceCategory,
   OccurrenceRecord,
+  SosAlertRecord,
 } from '../../types/guardops';
 
 interface GuardStatePayload {
@@ -49,6 +54,7 @@ interface GuardStatePayload {
   companyName?: string;
   isOnDuty: boolean;
   shiftStartedIso: string | null;
+  activeSosAlert?: SosAlertRecord | null;
   todayOccurrences: OccurrenceRecord[];
   todayIncidents: IncidentRecord[];
   shiftHistory: GuardShiftHistoryItem[];
@@ -102,6 +108,23 @@ export function GuardMobilePortal() {
     capturedAt: string;
   } | null>(null);
 
+  // Real-time Browser Geolocation GPS state (revocable by guard)
+  const [gpsSharingEnabled, setGpsSharingEnabled] = useState(true);
+  const [gpsRetryTick, setGpsRetryTick] = useState(0);
+  const [gpsStatus, setGpsStatus] = useState<
+    'idle' | 'acquiring' | 'live' | 'paused' | 'denied' | 'unsupported'
+  >('idle');
+  const [gpsCoords, setGpsCoords] = useState<{
+    latitude: number;
+    longitude: number;
+    accuracy: number;
+  } | null>(null);
+  const lastSentGpsRef = React.useRef<{ time: number; lat: number; lng: number }>({
+    time: 0,
+    lat: 0,
+    lng: 0,
+  });
+
   // Observation Form
   const [occCategory, setOccCategory] = useState<OccurrenceCategory>('Routine Patrol');
   const [occDescription, setOccDescription] = useState('');
@@ -121,6 +144,11 @@ export function GuardMobilePortal() {
   const [finalSummary, setFinalSummary] = useState('');
   const [reviewedConfirmed, setReviewedConfirmed] = useState(false);
   const [closeError, setCloseError] = useState<string | null>(null);
+
+  // SOS Panic State
+  const [sosConfirmOpen, setSosConfirmOpen] = useState(false);
+  const [sosNote, setSosNote] = useState('');
+  const [sosSending, setSosSending] = useState(false);
 
   const loadState = useCallback(async () => {
     try {
@@ -149,20 +177,176 @@ export function GuardMobilePortal() {
     return () => window.clearInterval(id);
   }, []);
 
-  useRealtime((event) => {
+  useRealtime((event, payload) => {
+    if ((event === 'sos:triggered' || event === 'sos:updated') && payload && typeof payload === 'object') {
+      const alert = payload as SosAlertRecord;
+      setState((prev) => {
+        if (!prev?.guard || alert.guardId !== prev.guard.id) return prev;
+        return {
+          ...prev,
+          activeSosAlert: alert.status === 'Resolved' ? null : alert,
+        };
+      });
+      if (event === 'sos:updated' && alert.status === 'Acknowledged') {
+        showToast({
+          title: 'Command Center Acknowledged SOS',
+          description: `${alert.acknowledgedBy ?? 'Management'} received your panic broadcast.`,
+          tone: 'success',
+        });
+      } else if (event === 'sos:updated' && alert.status === 'Resolved') {
+        showToast({
+          title: 'SOS Alert Cleared',
+          description: 'Command marked your SOS emergency as resolved.',
+          tone: 'info',
+        });
+      }
+      return;
+    }
+
     if (event.startsWith('report:') || event.startsWith('duty:')) {
       void loadState();
     }
   });
 
+  const sendGpsFix = useCallback(async (coords: GeolocationCoordinates) => {
+    const now = Date.now();
+    const prev = lastSentGpsRef.current;
+    const moved =
+      Math.abs(coords.latitude - prev.lat) > 0.00008 ||
+      Math.abs(coords.longitude - prev.lng) > 0.00008;
+    if (now - prev.time < 4000 && !moved) return;
+
+    lastSentGpsRef.current = { time: now, lat: coords.latitude, lng: coords.longitude };
+    setGpsCoords({
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      accuracy: Math.round(coords.accuracy || 10),
+    });
+    setGpsStatus('live');
+
+    try {
+      await apiRequest('/api/guard/location', {
+        method: 'POST',
+        body: JSON.stringify({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          accuracy: coords.accuracy,
+          heading: coords.heading,
+          speed: coords.speed,
+        }),
+      });
+    } catch {
+      // Keep watching; next GPS fix will retry cleanly without spamming error toasts
+    }
+  }, []);
+
+  const isGuardOnDuty = Boolean(state?.isOnDuty && state?.guard);
+
+  useEffect(() => {
+    if (!isGuardOnDuty) {
+      setGpsStatus('idle');
+      return;
+    }
+    if (!gpsSharingEnabled) {
+      setGpsStatus('paused');
+      return;
+    }
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      setGpsStatus('unsupported');
+      return;
+    }
+
+    setGpsStatus('acquiring');
+    const watchId = navigator.geolocation.watchPosition(
+      (position) => {
+        void sendGpsFix(position.coords);
+      },
+      (err) => {
+        if (err.code === err.PERMISSION_DENIED) {
+          setGpsStatus('denied');
+        }
+      },
+      {
+        enableHighAccuracy: true,
+        maximumAge: 3000,
+        timeout: 10000,
+      },
+    );
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [isGuardOnDuty, gpsSharingEnabled, gpsRetryTick, sendGpsFix]);
+
+  const acquireQuickPosition = (maxWaitMs = 4000): Promise<GeolocationCoordinates | null> => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      }, maxWaitMs);
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(timer);
+            resolve(pos.coords);
+          }
+        },
+        () => {
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(timer);
+            resolve(null);
+          }
+        },
+        { enableHighAccuracy: true, timeout: Math.max(1200, maxWaitMs - 200), maximumAge: 5000 },
+      );
+    });
+  };
+
   const handleReportOnDuty = async () => {
     setSubmitting(true);
     try {
-      await apiRequest('/api/guard/report-duty', { method: 'POST' });
+      const coords = gpsSharingEnabled ? await acquireQuickPosition() : null;
+      if (coords) {
+        setGpsCoords({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          accuracy: Math.round(coords.accuracy || 10),
+        });
+        setGpsStatus('live');
+        lastSentGpsRef.current = {
+          time: Date.now(),
+          lat: coords.latitude,
+          lng: coords.longitude,
+        };
+      }
+      await apiRequest('/api/guard/report-duty', {
+        method: 'POST',
+        body: JSON.stringify(
+          coords
+            ? {
+                latitude: coords.latitude,
+                longitude: coords.longitude,
+                accuracy: coords.accuracy,
+                heading: coords.heading,
+                speed: coords.speed,
+              }
+            : {},
+        ),
+      });
       await loadState();
       showToast({
         title: 'Reported On Duty',
-        description: 'Shift timer and simulated post tracking are now active.',
+        description: coords
+          ? 'Shift timer and real-time GPS tracking are now active.'
+          : 'Shift timer active. Enable browser location for real-time GPS updates.',
         tone: 'success',
       });
     } catch (err) {
@@ -193,6 +377,9 @@ export function GuardMobilePortal() {
           description: occDescription,
           evidenceUrl: capturedEvidence?.url,
           evidenceType: capturedEvidence?.type,
+          latitude: gpsCoords?.latitude,
+          longitude: gpsCoords?.longitude,
+          accuracy: gpsCoords?.accuracy,
         }),
       });
       setOccDescription('');
@@ -233,6 +420,9 @@ export function GuardMobilePortal() {
           locationName: incLocation,
           description: incDescription,
           evidenceUrl: capturedEvidence?.url,
+          latitude: gpsCoords?.latitude,
+          longitude: gpsCoords?.longitude,
+          accuracy: gpsCoords?.accuracy,
         }),
       });
       setIncDescription('');
@@ -280,6 +470,67 @@ export function GuardMobilePortal() {
     }
   };
 
+  const handleTriggerSos = async (overrideNote?: string) => {
+    if (sosSending) return;
+    setSosSending(true);
+    try {
+      const freshPos = await acquireQuickPosition(2200);
+      const lat = freshPos?.latitude ?? gpsCoords?.latitude ?? state?.guard?.latitude;
+      const lng = freshPos?.longitude ?? gpsCoords?.longitude ?? state?.guard?.longitude;
+      const acc = freshPos ? Math.round(freshPos.accuracy || 10) : gpsCoords?.accuracy;
+
+      if (freshPos) {
+        setGpsCoords({
+          latitude: freshPos.latitude,
+          longitude: freshPos.longitude,
+          accuracy: Math.round(freshPos.accuracy || 10),
+        });
+        setGpsStatus('live');
+      }
+
+      const res = await apiRequest<{
+        alert: SosAlertRecord;
+        guard: GuardRecord;
+      }>('/api/guard/sos', {
+        method: 'POST',
+        body: JSON.stringify({
+          latitude: lat,
+          longitude: lng,
+          accuracy: acc,
+          note: (overrideNote ?? sosNote).trim() || undefined,
+        }),
+      });
+
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              guard: res.guard,
+              activeSosAlert: res.alert,
+            }
+          : prev,
+      );
+      setSosConfirmOpen(false);
+      setSosNote('');
+      showToast({
+        title: 'SOS EMERGENCY SENT',
+        description:
+          res.alert.latitude !== undefined && res.alert.longitude !== undefined
+            ? `Siren & live GPS (${res.alert.latitude.toFixed(5)}, ${res.alert.longitude.toFixed(5)}) broadcast to Command.`
+            : 'Emergency siren alert broadcast to Company Command Center.',
+        tone: 'error',
+      });
+    } catch (err) {
+      showToast({
+        title: 'Unable to send SOS alert',
+        description: err instanceof Error ? err.message : 'Please try again immediately.',
+        tone: 'error',
+      });
+    } finally {
+      setSosSending(false);
+    }
+  };
+
   const formattedTime = new Date(nowMs).toLocaleTimeString([], {
     hour: '2-digit',
     minute: '2-digit',
@@ -293,6 +544,134 @@ export function GuardMobilePortal() {
 
   const cardCls =
     'rounded-2xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] p-4';
+
+  const activeSos = state?.activeSosAlert ?? null;
+  const sosEmergencyPanel = state?.guard ? (
+    activeSos ? (
+      <div
+        role="alert"
+        className="rounded-2xl border-2 border-red-500 bg-red-950 text-white p-4 space-y-3 shadow-lg shadow-red-600/25"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="w-10 h-10 rounded-xl bg-red-600 flex items-center justify-center animate-pulse shrink-0">
+              <Siren className="w-5 h-5 text-white" />
+            </div>
+            <div>
+              <p className="text-sm font-extrabold uppercase tracking-wide">
+                {activeSos.status === 'Acknowledged'
+                  ? 'SOS Acknowledged — Help En Route'
+                  : 'SOS Panic Broadcast Active'}
+              </p>
+              <p className="text-[11px] text-red-200">
+                {activeSos.status === 'Acknowledged'
+                  ? `Received by ${activeSos.acknowledgedBy ?? 'Command Center'}`
+                  : 'Company siren alert is sounding on Command Live Dashboard'}
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-600 text-[10px] font-bold uppercase shrink-0">
+            <Radio className="w-3 h-3 animate-ping" />
+            Live
+          </span>
+        </div>
+
+        <div className="rounded-xl bg-black/30 border border-white/15 px-3 py-2 text-[11px] space-y-1">
+          <p className="font-mono-tabular text-red-100">
+            Geo-Broadcast:{' '}
+            {activeSos.latitude !== undefined && activeSos.longitude !== undefined
+              ? `${activeSos.latitude.toFixed(5)}, ${activeSos.longitude.toFixed(5)} (${activeSos.coordSource === 'device' ? 'Live GPS' : 'Station Pin'})`
+              : `${activeSos.locationName} (${activeSos.postName})`}
+          </p>
+          {activeSos.note && <p className="text-white font-medium">Note: {activeSos.note}</p>}
+        </div>
+
+        <button
+          type="button"
+          disabled={sosSending}
+          onClick={() => void handleTriggerSos(activeSos.note)}
+          className="w-full min-h-[42px] rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold flex items-center justify-center gap-2"
+        >
+          <Navigation className="w-3.5 h-3.5" />
+          {sosSending ? 'Updating GPS Broadcast...' : 'Re-Ping Live GPS to Command'}
+        </button>
+      </div>
+    ) : sosConfirmOpen ? (
+      <div className="rounded-2xl border-2 border-red-500 bg-red-950/95 text-white p-4 space-y-3 shadow-lg shadow-red-600/20">
+        <div className="flex items-center gap-2.5">
+          <Siren className="w-5 h-5 text-red-400 animate-pulse shrink-0" />
+          <div>
+            <h3 className="text-sm font-extrabold uppercase">Confirm Emergency SOS Panic</h3>
+            <p className="text-[11px] text-red-200">
+              Triggers an instant siren & GPS broadcast on the Company Live Dashboard.
+            </p>
+          </div>
+        </div>
+
+        <div>
+          <label htmlFor="guard-sos-note" className="block text-[11px] font-semibold text-red-100 mb-1">
+            Optional Emergency Note (optional)
+          </label>
+          <input
+            id="guard-sos-note"
+            type="text"
+            maxLength={280}
+            value={sosNote}
+            onChange={(e) => setSosNote(e.target.value)}
+            placeholder="e.g., Armed intruder at main gate, send backup"
+            className="w-full px-3 py-2.5 rounded-xl bg-black/35 border border-red-400/40 text-white placeholder:text-red-200/50 text-xs focus:outline-none focus:border-white"
+          />
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            disabled={sosSending}
+            onClick={() => {
+              setSosConfirmOpen(false);
+              setSosNote('');
+            }}
+            className="min-h-[46px] rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={sosSending}
+            onClick={() => void handleTriggerSos()}
+            className="min-h-[46px] rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-extrabold uppercase tracking-wide shadow-lg shadow-red-600/40 flex items-center justify-center gap-1.5"
+          >
+            <Siren className="w-4 h-4" />
+            {sosSending ? 'Sending SOS...' : 'Send SOS Now'}
+          </button>
+        </div>
+      </div>
+    ) : (
+      <button
+        type="button"
+        onClick={() => setSosConfirmOpen(true)}
+        aria-label="Emergency SOS Panic Button"
+        className="w-full rounded-2xl bg-gradient-to-r from-red-600 to-rose-700 hover:from-red-500 hover:to-rose-600 active:scale-[0.99] text-white p-4 shadow-lg shadow-red-600/25 border border-red-400/50 flex items-center justify-between gap-3 transition-all cursor-pointer"
+      >
+        <div className="flex items-center gap-3 text-left">
+          <div className="w-12 h-12 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+            <Siren className="w-6 h-6 text-white" />
+          </div>
+          <div>
+            <span className="block text-sm font-extrabold uppercase tracking-wider">
+              SOS Panic Button
+            </span>
+            <span className="block text-[11px] text-red-100">
+              Instant GPS geo-broadcast &amp; command siren alert
+            </span>
+          </div>
+        </div>
+        <span className="px-3 py-1.5 rounded-lg bg-white text-red-700 text-xs font-black uppercase tracking-wider shrink-0">
+          SOS
+        </span>
+      </button>
+    )
+  ) : null;
 
   return (
     <div className="min-h-screen bg-[#F1F5F9] dark:bg-[#0B1324] text-slate-900 dark:text-slate-100 flex flex-col">
@@ -379,11 +758,12 @@ export function GuardMobilePortal() {
               <div className="space-y-4">
                 <div className={cardCls}>
                   <div className="flex items-center gap-3.5">
-                    <img
+                    <UserAvatar
+                      name={state.guard.name}
                       src={state.guard.avatar}
-                      alt={state.guard.name}
-                      referrerPolicy="no-referrer"
-                      className="w-14 h-14 rounded-full object-cover border-2 border-[#10A878]"
+                      sizeClass="w-14 h-14"
+                      textClass="text-base"
+                      borderClass="border-2 border-[#10A878]"
                     />
                     <div className="min-w-0 flex-1">
                       <p className="text-base font-bold text-slate-900 dark:text-white truncate">
@@ -436,7 +816,7 @@ export function GuardMobilePortal() {
                 {/* Dominant Primary Action */}
                 <div className={`${cardCls} space-y-3`}>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed text-center">
-                    Confirm your assigned location and report on duty to begin your shift.
+                    Confirm your assigned location and report on duty to stream real-time GPS to your command center.
                   </p>
                   <button
                     type="button"
@@ -444,12 +824,20 @@ export function GuardMobilePortal() {
                     onClick={() => void handleReportOnDuty()}
                     className="w-full min-h-[56px] rounded-xl bg-[#10A878] hover:bg-[#0E9369] active:scale-[0.99] text-white text-base font-extrabold tracking-wide shadow-lg shadow-[#10A878]/20 transition-all cursor-pointer"
                   >
-                    {submitting ? 'STARTING SHIFT...' : 'REPORT ON DUTY'}
+                    {submitting ? 'ACQUIRING GPS & STARTING...' : 'REPORT ON DUTY'}
                   </button>
-                  <p className="text-[11px] text-slate-400 text-center">
-                    Prototype simulation: location confirmation updates duty state without live GPS hardware.
-                  </p>
+                  <label className="flex items-center justify-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={gpsSharingEnabled}
+                      onChange={(e) => setGpsSharingEnabled(e.target.checked)}
+                      className="w-3.5 h-3.5 accent-[#10A878]"
+                    />
+                    <span>Share live device GPS during active duty (Google Maps Live View)</span>
+                  </label>
                 </div>
+
+                {sosEmergencyPanel}
               </div>
             ) : actionView === 'main' ? (
               /* ACTIVE DUTY SCREEN */
@@ -483,13 +871,57 @@ export function GuardMobilePortal() {
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-400 block">Tracking State</span>
-                      <span className="font-semibold text-emerald-300">
-                        Active (Prototype)
+                      <span className="text-slate-400 block">Live GPS Telemetry</span>
+                      <span className="font-semibold text-emerald-300 flex items-center gap-1">
+                        <Navigation className="w-3 h-3" />
+                        {gpsStatus === 'live'
+                          ? `Live (±${gpsCoords?.accuracy ?? state.guard.gpsAccuracyMeters}m)`
+                          : gpsStatus === 'acquiring'
+                            ? 'Acquiring GPS...'
+                            : gpsStatus === 'paused'
+                              ? 'Sharing Paused'
+                              : gpsStatus === 'denied'
+                                ? 'GPS Permission Denied'
+                                : state.guard.gpsSource === 'station'
+                                  ? 'Station Post Pin'
+                                  : 'Awaiting GPS'}
                       </span>
                     </div>
                   </div>
+
+                  <div className="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-mono-tabular text-slate-300">
+                      {gpsCoords
+                        ? `${gpsCoords.latitude.toFixed(5)}, ${gpsCoords.longitude.toFixed(5)}`
+                        : state.guard.latitude !== undefined && state.guard.longitude !== undefined
+                          ? `${state.guard.latitude.toFixed(5)}, ${state.guard.longitude.toFixed(5)}`
+                          : 'Waiting for browser GPS coordinates'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {gpsStatus === 'denied' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGpsSharingEnabled(true);
+                            setGpsRetryTick((t) => t + 1);
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-amber-500/20 text-amber-200 hover:bg-amber-500/30 font-semibold"
+                        >
+                          Retry GPS
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setGpsSharingEnabled((v) => !v)}
+                        className="px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 text-white font-semibold"
+                      >
+                        {gpsSharingEnabled ? 'Pause GPS' : 'Resume GPS'}
+                      </button>
+                    </div>
+                  </div>
                 </div>
+
+                {sosEmergencyPanel}
 
                 {/* 4 Prominent Quick Action Cards */}
                 <div>
@@ -576,7 +1008,12 @@ export function GuardMobilePortal() {
 
                     <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0D182D] border border-slate-200 dark:border-[#1E2E4A] text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
                       <p>Post: {state.guard.postName} ({state.guard.shiftType} Shift)</p>
-                      <p>GPS Context: {state.guard.locationName} (Simulated Prototype Check-in)</p>
+                      <p>
+                        GPS Context: {state.guard.locationName}{' '}
+                        {gpsCoords
+                          ? `(${gpsCoords.latitude.toFixed(5)}, ${gpsCoords.longitude.toFixed(5)} · ±${gpsCoords.accuracy}m)`
+                          : '(Station Post Context)'}
+                      </p>
                     </div>
 
                     <div>
@@ -1095,18 +1532,13 @@ export function GuardMobilePortal() {
         ) : (
           <div className={`${cardCls} space-y-4`}>
             <div className="flex items-center gap-3.5">
-              {state.guard?.avatar ? (
-                <img
-                  src={state.guard.avatar}
-                  alt={state.guard.name}
-                  referrerPolicy="no-referrer"
-                  className="w-16 h-16 rounded-full object-cover border-2 border-[#10A878]"
-                />
-              ) : (
-                <div className="w-16 h-16 rounded-full bg-[#10213D] text-[#10A878] border-2 border-[#10A878] flex items-center justify-center font-bold text-lg">
-                  {state.user?.initials ?? 'SG'}
-                </div>
-              )}
+              <UserAvatar
+                name={state.guard?.name ?? state.user?.name ?? 'Security Guard'}
+                src={state.guard?.avatar}
+                sizeClass="w-16 h-16"
+                textClass="text-lg"
+                borderClass="border-2 border-[#10A878]"
+              />
               <div>
                 <h2 className="text-base font-bold">
                   {state.guard?.name ?? state.user?.name ?? 'Security Guard'}

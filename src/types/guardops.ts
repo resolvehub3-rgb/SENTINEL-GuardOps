@@ -85,6 +85,9 @@ export interface LocationRecord {
   status: 'Active' | 'Attention' | 'Maintenance';
   mapX: number; // 0-100 map coordinates
   mapY: number; // 0-100 map coordinates
+  latitude?: number;
+  longitude?: number;
+  formattedAddress?: string;
   monthlyFee?: number;
   requiredGuards?: number;
   shiftCoverage?: string;
@@ -127,6 +130,12 @@ export interface GuardRecord {
   gpsAccuracyMeters: number | null;
   mapX: number;
   mapY: number;
+  latitude?: number;
+  longitude?: number;
+  heading?: number | null;
+  speedMps?: number | null;
+  gpsSource?: 'device' | 'station' | 'none';
+  lastGpsIso?: string | null;
   attendanceScore: number;
 }
 
@@ -226,7 +235,7 @@ export interface ActivityEvent {
   id: string;
   companyId?: string;
   scope: 'company' | 'supervisor' | 'admin';
-  type: 'checkin' | 'occurrence' | 'incident' | 'review' | 'verification' | 'assignment' | 'company' | 'billing';
+  type: 'checkin' | 'occurrence' | 'incident' | 'review' | 'verification' | 'assignment' | 'company' | 'billing' | 'sos';
   message: string;
   timeAgo: string;
   createdAt: string;
@@ -379,4 +388,60 @@ export interface MaintenanceHistoryRecord {
   actor: string;
   timestamp: string;
 }
+
+export type SmsRecipientRole = 'guard' | 'supervisor' | 'client';
+
+export type SmsCategory =
+  | 'guard_registration'
+  | 'supervisor_registration'
+  | 'client_registration'
+  | 'station_assignment'
+  | 'sos_alert'
+  | 'manual';
+
+export type SmsDispatchStatus = 'sent' | 'queued' | 'failed' | 'not_configured';
+
+export interface SmsTransactionRecord {
+  id: string;
+  companyId: string;
+  recipientName: string;
+  recipientRole: SmsRecipientRole;
+  recipientPhone: string;
+  category: SmsCategory;
+  messagePreview: string;
+  status: SmsDispatchStatus;
+  mode: 'sandbox' | 'live';
+  taskId?: string;
+  errorReason?: string;
+  createdAt: string;
+}
+
+export type SosAlertStatus = 'Active' | 'Acknowledged' | 'Resolved';
+
+export interface SosAlertRecord {
+  id: string;
+  companyId: string;
+  guardId: string;
+  guardName: string;
+  employeeId: string;
+  guardPhone: string;
+  locationId: string;
+  locationName: string;
+  postName: string;
+  supervisorId: string;
+  supervisorName: string;
+  latitude?: number;
+  longitude?: number;
+  accuracyMeters?: number;
+  coordSource: 'device' | 'station' | 'none';
+  note?: string;
+  status: SosAlertStatus;
+  triggeredAt: string;
+  acknowledgedAt?: string;
+  acknowledgedBy?: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+}
+
+
 

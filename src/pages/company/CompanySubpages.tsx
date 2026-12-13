@@ -9,6 +9,8 @@ import {
   FileText,
   MapPin,
   Megaphone,
+  MessageSquare,
+  Phone,
   Plus,
   Search,
   ShieldAlert,
@@ -25,6 +27,7 @@ import {
   YAxis,
 } from 'recharts';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { UserAvatar } from '../../components/common/UserAvatar';
 import { Modal } from '../../components/common/Modal';
 import { EmptyState } from '../../components/common/EmptyState';
 import {
@@ -35,7 +38,7 @@ import type {
   AssignStationPayload,
   CreateClientPayload,
 } from './CompanyClientModals';
-import { summarizeClientStationCoverage } from '../../utils/operations';
+import { isValidSmsPhoneNumber, summarizeClientStationCoverage } from '../../utils/operations';
 import type {
   AnnouncementRecord,
   AttendanceRecord,
@@ -49,6 +52,7 @@ import type {
   NotificationRecord,
   OccurrenceRecord,
   ShiftReportRecord,
+  SmsTransactionRecord,
   SupervisorRecord,
 } from '../../types/guardops';
 
@@ -68,6 +72,8 @@ interface CompanySubpagesProps {
   announcements: AnnouncementRecord[];
   notifications: NotificationRecord[];
   invoices: BillingInvoiceRecord[];
+  smsTransactions: SmsTransactionRecord[];
+  smsGatewayConfigured: boolean;
   onCreateSupervisor: (payload: {
     name: string;
     email: string;
@@ -79,6 +85,7 @@ interface CompanySubpagesProps {
   onAssignStation: (payload: AssignStationPayload) => Promise<void>;
   onCreateGuard: (payload: {
     name: string;
+    email?: string;
     phone: string;
     locationId: string;
     postName: string;
@@ -130,6 +137,8 @@ export function CompanySubpages({
   announcements,
   notifications,
   invoices,
+  smsTransactions,
+  smsGatewayConfigured,
   onCreateSupervisor,
   onCreateClient,
   onAssignStation,
@@ -162,12 +171,17 @@ export function CompanySubpages({
   const [newSupName, setNewSupName] = useState('');
   const [newSupEmail, setNewSupEmail] = useState('');
   const [newSupPhone, setNewSupPhone] = useState('');
+  const [supFormError, setSupFormError] = useState<string | null>(null);
+  const [supSubmitting, setSupSubmitting] = useState(false);
 
   const [newGuardName, setNewGuardName] = useState('');
+  const [newGuardEmail, setNewGuardEmail] = useState('');
   const [newGuardPhone, setNewGuardPhone] = useState('');
   const [newGuardLoc, setNewGuardLoc] = useState(locations[0]?.id ?? '');
   const [newGuardPost, setNewGuardPost] = useState('Main Access Gate');
   const [newGuardShift, setNewGuardShift] = useState<'Day' | 'Evening' | 'Night'>('Day');
+  const [guardFormError, setGuardFormError] = useState<string | null>(null);
+  const [guardSubmitting, setGuardSubmitting] = useState(false);
 
   const [newLocName, setNewLocName] = useState('');
   const [newLocAddress, setNewLocAddress] = useState('');
@@ -738,11 +752,11 @@ export function CompanySubpages({
                     <tr key={guard.id} className="hover:bg-slate-50/70 dark:hover:bg-white/3">
                       <td className="py-3 pr-4">
                         <div className="flex items-center gap-2.5">
-                          <img
+                          <UserAvatar
+                            name={guard.name}
                             src={guard.avatar}
-                            alt={guard.name}
-                            referrerPolicy="no-referrer"
-                            className="w-8 h-8 rounded-full object-cover border border-slate-200 dark:border-[#24395D]"
+                            sizeClass="w-8 h-8"
+                            borderClass="border border-slate-200 dark:border-[#24395D]"
                           />
                           <div>
                             <p className="font-bold text-slate-900 dark:text-white">
@@ -755,7 +769,10 @@ export function CompanySubpages({
                         </div>
                       </td>
                       <td className="py-3 px-3 font-mono-tabular text-slate-600 dark:text-slate-300">
-                        {guard.employeeId}
+                        <p>{guard.employeeId}</p>
+                        {guard.phone && (
+                          <p className="text-[11px] text-slate-400">{guard.phone}</p>
+                        )}
                       </td>
                       <td className="py-3 px-3">
                         <StatusBadge label={guard.status} compact />
@@ -788,9 +805,12 @@ export function CompanySubpages({
 
         <Modal
           open={guardModalOpen}
-          onClose={() => setGuardModalOpen(false)}
+          onClose={() => {
+            setGuardFormError(null);
+            setGuardModalOpen(false);
+          }}
           title="Deploy New Security Guard"
-          subtitle="Assign officer directly to an active site roster"
+          subtitle="Register officer, provision mobile login, and trigger SMS dispatch"
         >
           {locations.length === 0 ? (
             <div className="space-y-4 text-xs py-2">
@@ -812,37 +832,72 @@ export function CompanySubpages({
               className="space-y-3.5"
               onSubmit={async (e) => {
                 e.preventDefault();
-                await onCreateGuard({
-                  name: newGuardName,
-                  phone: newGuardPhone,
-                  locationId: newGuardLoc || (locations[0]?.id ?? ''),
-                  postName: newGuardPost,
-                  shiftType: newGuardShift,
-                });
-                setNewGuardName('');
-                setNewGuardPhone('');
-                setGuardModalOpen(false);
+                setGuardFormError(null);
+                if (!isValidSmsPhoneNumber(newGuardPhone)) {
+                  setGuardFormError('Please enter a valid phone number (e.g., 024 555 0190 or +233 24 555 0190) for real-time SMS alerts.');
+                  return;
+                }
+                setGuardSubmitting(true);
+                try {
+                  await onCreateGuard({
+                    name: newGuardName,
+                    email: newGuardEmail.trim() || undefined,
+                    phone: newGuardPhone,
+                    locationId: newGuardLoc || (locations[0]?.id ?? ''),
+                    postName: newGuardPost,
+                    shiftType: newGuardShift,
+                  });
+                  setNewGuardName('');
+                  setNewGuardEmail('');
+                  setNewGuardPhone('');
+                  setGuardModalOpen(false);
+                } catch (err) {
+                  setGuardFormError(err instanceof Error ? err.message : 'Unable to register guard.');
+                } finally {
+                  setGuardSubmitting(false);
+                }
               }}
             >
+              {guardFormError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-600 dark:text-red-300"
+                >
+                  {guardFormError}
+                </div>
+              )}
               <div>
-                <label className="block text-xs font-semibold mb-1">Full Name</label>
+                <label className="block text-xs font-semibold mb-1">Full Name *</label>
                 <input
                   required
                   value={newGuardName}
                   onChange={(e) => setNewGuardName(e.target.value)}
-                  placeholder="e.g., Daniel Mensah"
+                  placeholder="Enter guard full name"
                   className={`${inputCls} w-full`}
                 />
               </div>
-              <div>
-                <label className="block text-xs font-semibold mb-1">Contact Phone</label>
-                <input
-                  required
-                  value={newGuardPhone}
-                  onChange={(e) => setNewGuardPhone(e.target.value)}
-                  placeholder="+233 24 000 0000"
-                  className={`${inputCls} w-full`}
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Contact Phone (SMS) *</label>
+                  <input
+                    type="tel"
+                    required
+                    value={newGuardPhone}
+                    onChange={(e) => setNewGuardPhone(e.target.value)}
+                    placeholder="+233 24 000 0000"
+                    className={`${inputCls} w-full`}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Work Email (Optional)</label>
+                  <input
+                    type="email"
+                    value={newGuardEmail}
+                    onChange={(e) => setNewGuardEmail(e.target.value)}
+                    placeholder="Auto-generated if blank"
+                    className={`${inputCls} w-full`}
+                  />
+                </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -883,19 +938,29 @@ export function CompanySubpages({
                   className={`${inputCls} w-full`}
                 />
               </div>
+              <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                <MessageSquare className="w-3.5 h-3.5 text-[#10A878] shrink-0" />
+                <span>
+                  Real-time SMS with post assignment and portal sign-in credentials will be sent immediately.
+                </span>
+              </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setGuardModalOpen(false)}
+                  onClick={() => {
+                    setGuardFormError(null);
+                    setGuardModalOpen(false);
+                  }}
                   className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#24395D] text-xs font-semibold"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-lg bg-[#10A878] text-white text-xs font-semibold"
+                  disabled={guardSubmitting}
+                  className="px-4 py-2 rounded-lg bg-[#10A878] hover:bg-[#0D9468] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
                 >
-                  Deploy Guard
+                  {guardSubmitting ? 'Deploying & Sending SMS...' : 'Deploy Guard'}
                 </button>
               </div>
             </form>
@@ -911,11 +976,12 @@ export function CompanySubpages({
           {selectedGuard && (
             <div className="space-y-4 text-xs">
               <div className="flex items-center gap-3.5">
-                <img
+                <UserAvatar
+                  name={selectedGuard.name}
                   src={selectedGuard.avatar}
-                  alt={selectedGuard.name}
-                  referrerPolicy="no-referrer"
-                  className="w-14 h-14 rounded-full object-cover border-2 border-[#10A878]"
+                  sizeClass="w-14 h-14"
+                  textClass="text-base"
+                  borderClass="border-2 border-[#10A878]"
                 />
                 <div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white">
@@ -992,11 +1058,12 @@ export function CompanySubpages({
               <div key={sup.id} className={cardCls}>
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3">
-                    <img
+                    <UserAvatar
+                      name={sup.name}
                       src={sup.avatar}
-                      alt={sup.name}
-                      referrerPolicy="no-referrer"
-                      className="w-12 h-12 rounded-full object-cover border border-[#10A878]/40"
+                      sizeClass="w-12 h-12"
+                      textClass="text-sm"
+                      borderClass="border border-[#10A878]/40"
                     />
                     <div>
                       <h3 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -1005,6 +1072,12 @@ export function CompanySubpages({
                       <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
                         {sup.employeeId} · {sup.email}
                       </p>
+                      {sup.phone && (
+                        <p className="text-[11px] text-slate-400 flex items-center gap-1 mt-0.5">
+                          <Phone className="w-3 h-3 text-[#10A878]" />
+                          <span>{sup.phone}</span>
+                        </p>
+                      )}
                     </div>
                   </div>
                   <StatusBadge label={sup.status} compact />
@@ -1030,25 +1103,48 @@ export function CompanySubpages({
 
         <Modal
           open={supervisorModalOpen}
-          onClose={() => setSupervisorModalOpen(false)}
+          onClose={() => {
+            setSupFormError(null);
+            setSupervisorModalOpen(false);
+          }}
           title="Register Regional Supervisor"
-          subtitle="Create a supervisor account to assign to client stations"
+          subtitle="Create supervisor account, assign credentials, and send real-time SMS"
         >
           <form
             className="space-y-3.5"
             onSubmit={async (e) => {
               e.preventDefault();
-              await onCreateSupervisor({
-                name: newSupName,
-                email: newSupEmail,
-                phone: newSupPhone,
-              });
-              setNewSupName('');
-              setNewSupEmail('');
-              setNewSupPhone('');
-              setSupervisorModalOpen(false);
+              setSupFormError(null);
+              if (!isValidSmsPhoneNumber(newSupPhone)) {
+                setSupFormError('Please enter a valid phone number (e.g., 024 555 0190 or +233 24 555 0190) for real-time SMS alerts.');
+                return;
+              }
+              setSupSubmitting(true);
+              try {
+                await onCreateSupervisor({
+                  name: newSupName,
+                  email: newSupEmail,
+                  phone: newSupPhone,
+                });
+                setNewSupName('');
+                setNewSupEmail('');
+                setNewSupPhone('');
+                setSupervisorModalOpen(false);
+              } catch (err) {
+                setSupFormError(err instanceof Error ? err.message : 'Unable to register supervisor.');
+              } finally {
+                setSupSubmitting(false);
+              }
             }}
           >
+            {supFormError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-600 dark:text-red-300"
+              >
+                {supFormError}
+              </div>
+            )}
             <div>
               <label className="block text-xs font-semibold mb-1">Full Name *</label>
               <input
@@ -1071,27 +1167,39 @@ export function CompanySubpages({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold mb-1">Phone Number</label>
+              <label className="block text-xs font-semibold mb-1">Phone Number (SMS) *</label>
               <input
+                type="tel"
+                required
                 value={newSupPhone}
                 onChange={(e) => setNewSupPhone(e.target.value)}
                 placeholder="+233 24 000 0000"
                 className={`${inputCls} w-full`}
               />
             </div>
+            <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+              <MessageSquare className="w-3.5 h-3.5 text-[#10A878] shrink-0" />
+              <span>
+                Real-time SMS with Employee ID and portal sign-in credentials will be dispatched immediately.
+              </span>
+            </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setSupervisorModalOpen(false)}
+                onClick={() => {
+                  setSupFormError(null);
+                  setSupervisorModalOpen(false);
+                }}
                 className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#24395D] text-xs font-semibold"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 rounded-lg bg-[#10A878] text-white text-xs font-semibold"
+                disabled={supSubmitting}
+                className="px-4 py-2 rounded-lg bg-[#10A878] hover:bg-[#0D9468] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
               >
-                Add Supervisor
+                {supSubmitting ? 'Registering & Sending SMS...' : 'Add Supervisor'}
               </button>
             </div>
           </form>
@@ -1845,6 +1953,146 @@ export function CompanySubpages({
                   <Bar dataKey="attendance" fill="#10A878" radius={[6, 6, 0, 0]} />
                 </BarChart>
               </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (activeRoute === 'sms-logs') {
+    const categoryLabel: Record<SmsTransactionRecord['category'], string> = {
+      guard_registration: 'Guard Registration',
+      supervisor_registration: 'Supervisor Registration',
+      client_registration: 'Client Registration',
+      station_assignment: 'Team Assignment',
+      sos_alert: 'SOS Panic Alert',
+      manual: 'Manual Dispatch',
+    };
+    const statusLabel: Record<SmsTransactionRecord['status'], string> = {
+      sent: 'Sent',
+      queued: 'Queued',
+      failed: 'Failed',
+      not_configured: 'Config Needed',
+    };
+    const statusTone: Record<SmsTransactionRecord['status'], 'emerald' | 'blue' | 'red' | 'amber'> = {
+      sent: 'emerald',
+      queued: 'blue',
+      failed: 'red',
+      not_configured: 'amber',
+    };
+    const sentCount = smsTransactions.filter((s) => s.status === 'sent' || s.status === 'queued').length;
+    const failedCount = smsTransactions.filter((s) => s.status === 'failed').length;
+
+    return (
+      <div className="space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+              Real-Time SMS Dispatch Logs
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Live automated SMS alerts triggered when registering guards, supervisors, clients, and team assignments
+            </p>
+          </div>
+          <StatusBadge
+            label={smsGatewayConfigured ? 'SasuSync Gateway Connected' : 'Awaiting SasuSync API Keys'}
+            tone={smsGatewayConfigured ? 'emerald' : 'amber'}
+          />
+        </div>
+
+        {!smsGatewayConfigured && (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-3">
+            <MessageSquare className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+            <div>
+              <p className="font-bold">Live Carrier Delivery Requires SasuSync Server Secrets</p>
+              <p className="mt-0.5 opacity-90">
+                Add <code className="font-mono-tabular font-semibold">SASUSYNC_API_KEY</code> and{' '}
+                <code className="font-mono-tabular font-semibold">SASUSYNC_SENDER_ID</code> (plus optional{' '}
+                <code className="font-mono-tabular font-semibold">SASUSYNC_MODE=live</code>) in your server environment
+                secrets so queued onboarding and client SMS messages deliver over Ghana mobile networks.
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className={cardCls}>
+            <span className="text-xs text-slate-400">Total Dispatches Logged</span>
+            <p className="text-2xl font-bold tabular-nums mt-1">{smsTransactions.length}</p>
+          </div>
+          <div className={cardCls}>
+            <span className="text-xs text-slate-400">Accepted / Sent</span>
+            <p className="text-2xl font-bold tabular-nums text-[#10A878] mt-1">{sentCount}</p>
+          </div>
+          <div className={cardCls}>
+            <span className="text-xs text-slate-400">Failed Dispatches</span>
+            <p className="text-2xl font-bold tabular-nums text-red-500 mt-1">{failedCount}</p>
+          </div>
+        </div>
+
+        <div className={cardCls}>
+          {smsTransactions.length === 0 ? (
+            <EmptyState
+              title="No SMS dispatches yet"
+              description="Register a supervisor, deploy a guard, or add a client account to trigger real-time SMS notifications."
+              icon={MessageSquare}
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-[#1E2E4A] text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    <th className="py-3 pr-4">Recipient</th>
+                    <th className="py-3 px-3">Phone</th>
+                    <th className="py-3 px-3">Trigger Event</th>
+                    <th className="py-3 px-3">Message Preview</th>
+                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 pl-3 text-right">Time</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1A2A46] text-xs">
+                  {smsTransactions.map((tx) => (
+                    <tr key={tx.id} className="hover:bg-slate-50/70 dark:hover:bg-white/3">
+                      <td className="py-3 pr-4">
+                        <p className="font-bold text-slate-900 dark:text-white">{tx.recipientName}</p>
+                        <p className="text-[11px] uppercase tracking-wider text-slate-400">
+                          {tx.recipientRole}
+                        </p>
+                      </td>
+                      <td className="py-3 px-3 font-mono-tabular text-slate-600 dark:text-slate-300">
+                        {tx.recipientPhone}
+                      </td>
+                      <td className="py-3 px-3 font-semibold text-slate-700 dark:text-slate-200">
+                        {categoryLabel[tx.category]}
+                      </td>
+                      <td className="py-3 px-3 max-w-xs">
+                        <p className="text-slate-600 dark:text-slate-300 line-clamp-2">
+                          {tx.messagePreview}
+                        </p>
+                        {tx.errorReason && (
+                          <p className="text-[11px] text-amber-600 dark:text-amber-300 mt-0.5">
+                            {tx.errorReason}
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-3 px-3">
+                        <StatusBadge
+                          label={statusLabel[tx.status]}
+                          tone={statusTone[tx.status]}
+                          compact
+                        />
+                      </td>
+                      <td className="py-3 pl-3 text-right font-mono-tabular text-[11px] text-slate-400 whitespace-nowrap">
+                        {new Date(tx.createdAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </div>

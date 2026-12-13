@@ -23,6 +23,7 @@ import { DashboardShell } from '../../components/common/DashboardShell';
 import type { SidebarNavGroup } from '../../components/common/DashboardShell';
 import { KpiCard } from '../../components/common/KpiCard';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { UserAvatar } from '../../components/common/UserAvatar';
 import { Modal } from '../../components/common/Modal';
 import { EmptyState, LoadingSkeleton } from '../../components/common/EmptyState';
 import { ReportReviewModal } from './ReportReviewModal';
@@ -324,11 +325,11 @@ export function SupervisorPortal() {
                           <tr key={g.id} className="hover:bg-slate-50/70 dark:hover:bg-white/3">
                             <td className="py-2.5 pr-3">
                               <div className="flex items-center gap-2.5">
-                                <img
+                                <UserAvatar
+                                  name={g.name}
                                   src={g.avatar}
-                                  alt={g.name}
-                                  referrerPolicy="no-referrer"
-                                  className="w-7 h-7 rounded-full object-cover"
+                                  sizeClass="w-7 h-7"
+                                  textClass="text-[10px]"
                                 />
                                 <div>
                                   <p className="font-bold text-slate-900 dark:text-white">
@@ -654,11 +655,11 @@ export function SupervisorPortal() {
                 <div key={g.id} className={cardCls}>
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-3">
-                      <img
+                      <UserAvatar
+                        name={g.name}
                         src={g.avatar}
-                        alt={g.name}
-                        referrerPolicy="no-referrer"
-                        className="w-11 h-11 rounded-full object-cover"
+                        sizeClass="w-11 h-11"
+                        textClass="text-sm"
                       />
                       <div>
                         <p className="text-sm font-bold">{g.name}</p>
@@ -963,11 +964,12 @@ export function SupervisorPortal() {
             {activeRoute === 'profile' ? 'Supervisor Profile' : 'Supervisor Preferences'}
           </h2>
           <div className="flex items-center gap-3.5">
-            <img
+            <UserAvatar
+              name={data.supervisor.name}
               src={data.supervisor.avatar}
-              alt={data.supervisor.name}
-              referrerPolicy="no-referrer"
-              className="w-14 h-14 rounded-full object-cover border-2 border-[#10A878]"
+              sizeClass="w-14 h-14"
+              textClass="text-base"
+              borderClass="border-2 border-[#10A878]"
             />
             <div>
               <p className="text-base font-bold">{data.supervisor.name}</p>
@@ -996,11 +998,12 @@ export function SupervisorPortal() {
         {selectedGuard && (
           <div className="space-y-4 text-xs">
             <div className="flex items-center gap-3.5">
-              <img
+              <UserAvatar
+                name={selectedGuard.name}
                 src={selectedGuard.avatar}
-                alt={selectedGuard.name}
-                referrerPolicy="no-referrer"
-                className="w-14 h-14 rounded-full object-cover border-2 border-[#10A878]"
+                sizeClass="w-14 h-14"
+                textClass="text-base"
+                borderClass="border-2 border-[#10A878]"
               />
               <div>
                 <p className="text-base font-bold">{selectedGuard.name}</p>

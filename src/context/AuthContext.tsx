@@ -1,12 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { authApi, getStoredToken, setStoredToken } from '../services/api';
-import type { AuthUser, UserRole } from '../types/guardops';
+import type { AuthUser } from '../types/guardops';
 
 interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
   loginWithCredentials: (email: string, password: string) => Promise<AuthUser>;
-  loginToPortal: (role: UserRole) => Promise<AuthUser>;
   registerCompany: (payload: {
     companyName: string;
     contactName: string;
@@ -27,19 +26,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     const init = async () => {
       try {
-        const params = new URLSearchParams(window.location.search);
-        const autostartRole = params.get('role') as UserRole | null;
-        if (
-          params.get('autostart') === '1' &&
-          autostartRole &&
-          ['company', 'supervisor', 'guard', 'admin'].includes(autostartRole)
-        ) {
-          const res = await authApi.portalLogin(autostartRole);
-          setStoredToken(res.token);
-          if (active) setUser(res.user);
-          return;
-        }
-
         if (getStoredToken()) {
           const res = await authApi.me();
           if (active) setUser(res.user);
@@ -63,13 +49,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const loginWithCredentials = useCallback(async (email: string, password: string) => {
     const res = await authApi.login(email, password);
-    setStoredToken(res.token);
-    setUser(res.user);
-    return res.user;
-  }, []);
-
-  const loginToPortal = useCallback(async (role: UserRole) => {
-    const res = await authApi.portalLogin(role);
     setStoredToken(res.token);
     setUser(res.user);
     return res.user;
@@ -108,7 +87,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         loading,
         loginWithCredentials,
-        loginToPortal,
         registerCompany,
         logout,
       }}

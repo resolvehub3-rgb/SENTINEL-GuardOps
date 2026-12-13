@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Lock,
   MapPin,
+  MessageSquare,
   Shield,
   UserCheck,
   UserPlus,
@@ -218,9 +219,11 @@ export function ClientRegistrationModal({
       supervisorMode,
       supervisorId,
       newSupervisorName,
+      newSupervisorPhone,
       guardMode,
       guardId,
       newGuardName,
+      newGuardPhone,
       shiftType,
     });
     if (!check.valid) {
@@ -392,7 +395,7 @@ export function ClientRegistrationModal({
               </div>
               <div>
                 <label htmlFor="cli-phone" className="block text-xs font-semibold mb-1">
-                  Contact Phone *
+                  Contact Phone (SMS) *
                 </label>
                 <input
                   id="cli-phone"
@@ -403,6 +406,9 @@ export function ClientRegistrationModal({
                   placeholder="+233 24 555 0190"
                   className={inputCls}
                 />
+                <p className="text-[10px] text-slate-400 mt-1">
+                  Receives registration &amp; team assignment SMS.
+                </p>
               </div>
             </div>
           </div>
@@ -606,7 +612,8 @@ export function ClientRegistrationModal({
               </p>
               <p className="text-slate-600 dark:text-slate-300 mt-0.5">
                 Work Station: <strong>{createdLocation?.name}</strong> ({createdLocation?.address}). Now
-                assign a Supervisor and Guard to activate coverage.
+                assign a Supervisor and Guard — SMS notifications will be sent to the client,
+                supervisor, and guard automatically.
               </p>
             </div>
           </div>
@@ -673,9 +680,11 @@ export function ClientRegistrationModal({
                   className={inputCls}
                 />
                 <input
+                  type="tel"
+                  required
                   value={newSupervisorPhone}
                   onChange={(e) => setNewSupervisorPhone(e.target.value)}
-                  placeholder="Phone (+233 ...)"
+                  placeholder="Phone (+233 24 ...) *"
                   className={inputCls}
                 />
               </div>
@@ -736,9 +745,11 @@ export function ClientRegistrationModal({
                   className={inputCls}
                 />
                 <input
+                  type="tel"
+                  required
                   value={newGuardPhone}
                   onChange={(e) => setNewGuardPhone(e.target.value)}
-                  placeholder="Guard Phone (+233 ...)"
+                  placeholder="Guard Phone (+233 24 ...) *"
                   className={inputCls}
                 />
               </div>
@@ -773,6 +784,13 @@ export function ClientRegistrationModal({
                 <option value="Night">Night Shift (10:00 PM – 06:00 AM)</option>
               </select>
             </div>
+          </div>
+
+          <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+            <MessageSquare className="w-3.5 h-3.5 text-[#10A878] shrink-0" />
+            <span>
+              Real-time SMS alerts will notify the client, supervisor, and guard immediately upon assignment.
+            </span>
           </div>
 
           <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-[#1E2E4A]">
@@ -873,9 +891,11 @@ export function StationTeamAssignModal({
       supervisorMode,
       supervisorId,
       newSupervisorName,
+      newSupervisorPhone,
       guardMode,
       guardId,
       newGuardName,
+      newGuardPhone,
       shiftType,
     });
     if (!check.valid) {
@@ -1012,9 +1032,11 @@ export function StationTeamAssignModal({
                   className={inputCls}
                 />
                 <input
+                  type="tel"
+                  required
                   value={newSupervisorPhone}
                   onChange={(e) => setNewSupervisorPhone(e.target.value)}
-                  placeholder="Phone"
+                  placeholder="Phone (+233 ...) *"
                   className={inputCls}
                 />
               </div>
@@ -1077,13 +1099,22 @@ export function StationTeamAssignModal({
                   className={inputCls}
                 />
                 <input
+                  type="tel"
+                  required
                   value={newGuardPhone}
                   onChange={(e) => setNewGuardPhone(e.target.value)}
-                  placeholder="Phone Number"
+                  placeholder="Phone (+233 ...) *"
                   className={inputCls}
                 />
               </div>
             )}
+          </div>
+
+          <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+            <MessageSquare className="w-3.5 h-3.5 text-[#10A878] shrink-0" />
+            <span>
+              Real-time SMS alerts will notify the client, supervisor, and guard immediately on save.
+            </span>
           </div>
 
           <div className="grid grid-cols-2 gap-3">

@@ -7,7 +7,13 @@ import {
   computeSupervisorMetrics,
   filterOnDutyGuardsForLiveMap,
   formatShiftDuration,
+  isSosAlertOpen,
+  isValidSmsPhoneNumber,
+  normalizePhoneForSms,
+  sanitizeSosNote,
   shouldDisplayMaintenanceModal,
+  shouldSoundSosSiren,
+  sortSosAlertsByUrgency,
   summarizeClientStationCoverage,
   validateClientOnboardingInput,
   validateCompanyRegistrationInput,
@@ -28,6 +34,7 @@ import type {
   LocationRecord,
   MaintenanceConfig,
   ShiftReportRecord,
+  SosAlertRecord,
   SystemServiceHealthRecord,
 } from '../types/guardops.ts';
 
@@ -535,13 +542,92 @@ test('empty operational datasets compute exact zero metrics across all roles', (
       locationId: 'loc-1',
       supervisorMode: 'new',
       newSupervisorName: 'Kwame Boateng',
+      newSupervisorPhone: '0245550101',
       guardMode: 'new',
       newGuardName: 'Yaw Mensah',
+      newGuardPhone: '+233 24 555 0102',
       shiftType: 'Day',
     }).valid,
     true,
   );
+
+  assert.equal(
+    validateStationAssignmentInput({
+      locationId: 'loc-1',
+      supervisorMode: 'new',
+      newSupervisorName: 'Kwame Boateng',
+      newSupervisorPhone: '',
+      guardMode: 'new',
+      newGuardName: 'Yaw Mensah',
+      newGuardPhone: '+233 24 555 0102',
+      shiftType: 'Day',
+    }).valid,
+    false,
+  );
 });
+
+test('normalizePhoneForSms and isValidSmsPhoneNumber handle Ghana and international numbers', () => {
+  assert.equal(normalizePhoneForSms('024 555 0190'), '+233245550190');
+  assert.equal(normalizePhoneForSms('+233 20-123-4567'), '+233201234567');
+  assert.equal(normalizePhoneForSms('233541234567'), '+233541234567');
+  assert.equal(isValidSmsPhoneNumber('0245550190'), true);
+  assert.equal(isValidSmsPhoneNumber('+233 24 555 0190'), true);
+  assert.equal(isValidSmsPhoneNumber('1234'), false);
+  assert.equal(isValidSmsPhoneNumber(''), false);
+});
+
+test('SOS alert helpers prioritize active panic alerts, control siren trigger, and sanitize notes', () => {
+  const baseAlert: SosAlertRecord = {
+    id: 'sos-1',
+    companyId: 'c1',
+    guardId: 'g1',
+    guardName: 'Kwame Mensah',
+    employeeId: 'GRD-001',
+    guardPhone: '+233245550190',
+    locationId: 'loc-1',
+    locationName: 'Accra Mall Gate',
+    postName: 'North Gate',
+    supervisorId: 'sup-1',
+    supervisorName: 'Marcus Cole',
+    latitude: 5.622,
+    longitude: -0.173,
+    coordSource: 'device',
+    status: 'Resolved',
+    triggeredAt: '2026-12-12T10:00:00.000Z',
+  };
+
+  const ackAlert: SosAlertRecord = {
+    ...baseAlert,
+    id: 'sos-2',
+    status: 'Acknowledged',
+    triggeredAt: '2026-12-12T10:05:00.000Z',
+  };
+  const activeAlert: SosAlertRecord = {
+    ...baseAlert,
+    id: 'sos-3',
+    status: 'Active',
+    triggeredAt: '2026-12-12T10:02:00.000Z',
+  };
+
+  assert.equal(isSosAlertOpen(baseAlert), false);
+  assert.equal(isSosAlertOpen(ackAlert), true);
+  assert.equal(isSosAlertOpen(activeAlert), true);
+
+  assert.equal(shouldSoundSosSiren([baseAlert, ackAlert]), false);
+  assert.equal(shouldSoundSosSiren([baseAlert, ackAlert, activeAlert]), true);
+
+  const sorted = sortSosAlertsByUrgency([baseAlert, ackAlert, activeAlert]);
+  assert.deepEqual(
+    sorted.map((item) => item.id),
+    ['sos-3', 'sos-2', 'sos-1'],
+  );
+
+  assert.equal(sanitizeSosNote('   \n\t  '), undefined);
+  assert.equal(sanitizeSosNote('Intruder at north perimeter gate!')?.length, 33);
+  assert.equal(sanitizeSosNote('x'.repeat(400))?.length, 280);
+});
+
+
 
 
 

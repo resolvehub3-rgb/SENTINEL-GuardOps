@@ -7,6 +7,7 @@ import type {
   LocationRecord,
   MaintenanceConfig,
   ShiftReportRecord,
+  SosAlertRecord,
   SystemServiceHealthRecord,
   UserRole,
 } from '../types/guardops.ts';
@@ -390,9 +391,11 @@ export function validateStationAssignmentInput(input: {
   supervisorMode?: 'existing' | 'new';
   supervisorId?: string;
   newSupervisorName?: string;
+  newSupervisorPhone?: string;
   guardMode?: 'existing' | 'new';
   guardId?: string;
   newGuardName?: string;
+  newGuardPhone?: string;
   shiftType?: string;
 }): { valid: boolean; error?: string } {
   if (!input.locationId || !input.locationId.trim()) {
@@ -407,6 +410,9 @@ export function validateStationAssignmentInput(input: {
     if (!input.newSupervisorName || input.newSupervisorName.trim().length < 2) {
       return { valid: false, error: 'Please enter the new supervisor full name.' };
     }
+    if (!isValidSmsPhoneNumber(input.newSupervisorPhone)) {
+      return { valid: false, error: 'Please enter a valid supervisor phone number for SMS alerts.' };
+    }
   }
   const mode = input.guardMode ?? 'existing';
   if (mode === 'existing') {
@@ -416,6 +422,9 @@ export function validateStationAssignmentInput(input: {
   } else {
     if (!input.newGuardName || input.newGuardName.trim().length < 2) {
       return { valid: false, error: 'Please enter the new guard full name.' };
+    }
+    if (!isValidSmsPhoneNumber(input.newGuardPhone)) {
+      return { valid: false, error: 'Please enter a valid guard phone number for SMS alerts.' };
     }
   }
   if (!input.shiftType || !['Day', 'Evening', 'Night'].includes(input.shiftType)) {
@@ -457,6 +466,64 @@ export function summarizeClientStationCoverage(
     supervisorsAssigned,
   };
 }
+
+/**
+ * Normalizes a Ghana or international phone number into E.164-compatible format for SMS dispatch.
+ * Local 10-digit Ghana numbers starting with 0 (e.g. 0245550190) are normalized to +233245550190.
+ */
+export function normalizePhoneForSms(rawPhone: string): string {
+  const cleaned = rawPhone.replace(/[\s\-().]/g, '').trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('00')) {
+    return `+${cleaned.slice(2)}`;
+  }
+  if (cleaned.startsWith('+')) {
+    return cleaned;
+  }
+  if (/^0\d{9}$/.test(cleaned)) {
+    return `+233${cleaned.slice(1)}`;
+  }
+  if (/^233\d{9}$/.test(cleaned)) {
+    return `+${cleaned}`;
+  }
+  return cleaned;
+}
+
+export function isValidSmsPhoneNumber(rawPhone: string | undefined): boolean {
+  if (!rawPhone) return false;
+  const normalized = normalizePhoneForSms(rawPhone);
+  return /^\+?\d{9,15}$/.test(normalized);
+}
+
+export function isSosAlertOpen(alert: SosAlertRecord): boolean {
+  return alert.status === 'Active' || alert.status === 'Acknowledged';
+}
+
+export function shouldSoundSosSiren(alerts: SosAlertRecord[]): boolean {
+  return alerts.some((alert) => alert.status === 'Active');
+}
+
+export function sortSosAlertsByUrgency(alerts: SosAlertRecord[]): SosAlertRecord[] {
+  const rank: Record<SosAlertRecord['status'], number> = {
+    Active: 0,
+    Acknowledged: 1,
+    Resolved: 2,
+  };
+  return [...alerts].sort((a, b) => {
+    const rankDiff = rank[a.status] - rank[b.status];
+    if (rankDiff !== 0) return rankDiff;
+    return b.triggeredAt.localeCompare(a.triggeredAt);
+  });
+}
+
+export function sanitizeSosNote(rawNote: unknown): string | undefined {
+  if (typeof rawNote !== 'string') return undefined;
+  const cleaned = rawNote.replace(/[\u0000-\u001F\u007F]/g, ' ').trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, 280);
+}
+
+
 
 
 

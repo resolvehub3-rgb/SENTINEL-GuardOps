@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { CheckCircle2, RotateCcw, AlertTriangle, FileText } from 'lucide-react';
 import { Modal } from '../../components/common/Modal';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { UserAvatar } from '../../components/common/UserAvatar';
 import { validateReportReviewAction } from '../../utils/operations';
 import type {
   IncidentRecord,
@@ -89,11 +90,12 @@ export function ReportReviewModal({
         {/* Guard & Attendance Summary */}
         <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E2E4A] bg-slate-50/80 dark:bg-[#0D182D]">
           <div className="flex items-center gap-3">
-            <img
+            <UserAvatar
+              name={report.guardName}
               src={report.guardAvatar}
-              alt={report.guardName}
-              referrerPolicy="no-referrer"
-              className="w-11 h-11 rounded-full object-cover border border-[#10A878]/50"
+              sizeClass="w-11 h-11"
+              textClass="text-sm"
+              borderClass="border border-[#10A878]/50"
             />
             <div>
               <p className="text-sm font-bold text-slate-900 dark:text-white">

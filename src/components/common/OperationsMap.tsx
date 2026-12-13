@@ -1,201 +1,688 @@
-import React, { useState } from 'react';
-import { MapPin, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
-import type { GuardRecord } from '../../types/guardops';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  APIProvider,
+  AdvancedMarker,
+  APILoadingStatus,
+  ColorScheme,
+  InfoWindow,
+  Map as GoogleMap,
+  Pin,
+  useAdvancedMarkerRef,
+  useApiLoadingStatus,
+  useMap,
+} from '@vis.gl/react-google-maps';
+import {
+  Crosshair,
+  Layers,
+  LocateFixed,
+  MapPin,
+  Navigation,
+  Radio,
+  Shield,
+} from 'lucide-react';
+import { useTheme } from '../../context/ThemeContext';
+import type { GuardRecord, LocationRecord } from '../../types/guardops';
+
+const GMP_ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
+
+// Ghana national bounding box (approx. 4.73°N–11.17°N, 3.25°W–1.18°E with slight coastal/border margin)
+const GHANA_BOUNDS = {
+  north: 11.25,
+  south: 4.65,
+  west: -3.35,
+  east: 1.3,
+};
+
+const GHANA_DEFAULT_CENTER = { lat: 7.95, lng: -1.03 };
+
+const GHANA_MAP_RESTRICTION = {
+  latLngBounds: GHANA_BOUNDS,
+  strictBounds: true,
+};
+
+type GoogleMapTypeId = 'roadmap' | 'satellite' | 'hybrid' | 'terrain';
 
 interface OperationsMapProps {
   guards: GuardRecord[];
+  locations?: LocationRecord[];
   selectedGuardId?: string | null;
+  sosGuardIds?: string[];
   onSelectGuard?: (guard: GuardRecord) => void;
+  onUpdateLocationCoords?: (
+    locationId: string,
+    coords: { latitude: number; longitude: number },
+  ) => Promise<void> | void;
+  realtimeConnected?: boolean;
   heightClass?: string;
   showLegend?: boolean;
 }
 
+function isFiniteCoord(v: unknown, min: number, max: number): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
+}
+
+function getCoords(lat: unknown, lng: unknown): { lat: number; lng: number } | null {
+  if (!isFiniteCoord(lat, -90, 90) || !isFiniteCoord(lng, -180, 180)) {
+    return null;
+  }
+  return { lat, lng };
+}
+
+function isWithinGhana(coords: { lat: number; lng: number } | null): coords is { lat: number; lng: number } {
+  if (!coords) return false;
+  return (
+    coords.lat >= GHANA_BOUNDS.south &&
+    coords.lat <= GHANA_BOUNDS.north &&
+    coords.lng >= GHANA_BOUNDS.west &&
+    coords.lng <= GHANA_BOUNDS.east
+  );
+}
+
+interface ViewportControllerProps {
+  pointsKey: string;
+  points: Array<{ lat: number; lng: number }>;
+  selectedCoordKey: string;
+  selectedCoord: { lat: number; lng: number } | null;
+  fitTrigger: number;
+  panTarget: { lat: number; lng: number; zoom?: number; seq: number } | null;
+}
+
+function MapViewportController({
+  pointsKey,
+  points,
+  selectedCoordKey,
+  selectedCoord,
+  fitTrigger,
+  panTarget,
+}: ViewportControllerProps) {
+  const map = useMap();
+  const hasAutoFittedRef = useRef(false);
+  const pointsRef = useRef(points);
+  pointsRef.current = points;
+  const selectedRef = useRef(selectedCoord);
+  selectedRef.current = selectedCoord;
+
+  useEffect(() => {
+    if (!map) return;
+    const pts = pointsRef.current;
+
+    if (pts.length === 0) {
+      if (fitTrigger > 0) {
+        map.fitBounds(GHANA_BOUNDS, 16);
+      }
+      return;
+    }
+
+    if (!hasAutoFittedRef.current || fitTrigger > 0) {
+      hasAutoFittedRef.current = true;
+      if (pts.length === 1) {
+        map.panTo(pts[0]);
+        map.setZoom(14);
+      } else {
+        let north = -90;
+        let south = 90;
+        let east = -180;
+        let west = 180;
+        for (const pt of pts) {
+          if (pt.lat > north) north = pt.lat;
+          if (pt.lat < south) south = pt.lat;
+          if (pt.lng > east) east = pt.lng;
+          if (pt.lng < west) west = pt.lng;
+        }
+        map.fitBounds({ north, south, east, west }, 56);
+      }
+    }
+  }, [map, pointsKey, fitTrigger]);
+
+  useEffect(() => {
+    if (!map || !selectedCoordKey || !selectedRef.current) return;
+    if (!isWithinGhana(selectedRef.current)) return;
+    map.panTo(selectedRef.current);
+    const currentZoom = map.getZoom() ?? 7;
+    if (currentZoom < 14) {
+      map.setZoom(14);
+    }
+  }, [map, selectedCoordKey]);
+
+  useEffect(() => {
+    if (!map || !panTarget) return;
+    map.panTo({ lat: panTarget.lat, lng: panTarget.lng });
+    if (panTarget.zoom) {
+      map.setZoom(panTarget.zoom);
+    }
+  }, [map, panTarget]);
+
+  return null;
+}
+
+function GuardMarkerItem({
+  guard,
+  isSelected,
+  isSos,
+  isInfoOpen,
+  onSelect,
+  onCloseInfo,
+}: {
+  guard: GuardRecord;
+  isSelected: boolean;
+  isSos: boolean;
+  isInfoOpen: boolean;
+  onSelect: () => void;
+  onCloseInfo: () => void;
+}) {
+  const [markerRef, marker] = useAdvancedMarkerRef();
+  const rawCoords = getCoords(guard.latitude, guard.longitude);
+  const coords = isWithinGhana(rawCoords) ? rawCoords : null;
+  if (!coords) return null;
+
+  const isLiveDevice = guard.gpsSource === 'device' && guard.trackingState === 'On Duty';
+  const pinColor = isSos
+    ? 'bg-red-600 border-white'
+    : guard.trackingState === 'On Duty'
+      ? 'bg-[#10A878] border-white'
+      : guard.trackingState === 'Location Stale'
+        ? 'bg-amber-500 border-white'
+        : 'bg-slate-500 border-white';
+
+  const baseZ = Math.max(1, Math.round((90 - coords.lat) * 10));
+
+  return (
+    <>
+      <AdvancedMarker
+        ref={markerRef}
+        position={coords}
+        onClick={onSelect}
+        title={isSos ? `SOS PANIC: ${guard.name} · ${guard.locationName}` : `${guard.name} · ${guard.locationName}`}
+        zIndex={isSos ? 5000 : isSelected ? 2000 : baseZ}
+      >
+        <div className="relative flex flex-col items-center cursor-pointer group">
+          {isSos && (
+            <>
+              <span className="mb-1 px-1.5 py-0.5 rounded bg-red-600 text-white text-[9px] font-black uppercase tracking-wider shadow-lg animate-pulse border border-white/80">
+                SOS PANIC
+              </span>
+              <span className="absolute top-4 -inset-2 rounded-full bg-red-600/45 animate-ping pointer-events-none" />
+            </>
+          )}
+          {!isSos && isLiveDevice && (
+            <span className="absolute -inset-1.5 rounded-full bg-[#10A878]/35 animate-ping pointer-events-none" />
+          )}
+          {isSelected && (
+            <span
+              className={`absolute -inset-2 rounded-full ring-4 pointer-events-none ${
+                isSos ? 'ring-red-400/80' : 'ring-blue-400/50'
+              }`}
+            />
+          )}
+          <div
+            className={`relative flex items-center justify-center w-9 h-9 rounded-full border-2 shadow-lg transition-transform duration-150 ${pinColor} ${
+              isSelected || isSos ? 'scale-115' : 'group-hover:scale-110'
+            }`}
+          >
+            {guard.avatar ? (
+              <img
+                src={guard.avatar}
+                alt={guard.name}
+                referrerPolicy="no-referrer"
+                className="w-full h-full rounded-full object-cover"
+              />
+            ) : (
+              <Shield className="w-4 h-4 text-white" />
+            )}
+            <span
+              className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white ${
+                isSos
+                  ? 'bg-red-500 animate-pulse'
+                  : isLiveDevice
+                    ? 'bg-[#10A878]'
+                    : guard.trackingState === 'Location Stale'
+                      ? 'bg-amber-400'
+                      : 'bg-blue-400'
+              }`}
+            />
+          </div>
+          <span
+            className={`mt-1 px-2 py-0.5 rounded-md text-white text-[10px] font-bold whitespace-nowrap shadow-md border ${
+              isSos
+                ? 'bg-red-700 border-red-300'
+                : 'bg-[#10213D]/90 border-white/15'
+            }`}
+          >
+            {guard.name.split(' ')[0]}
+          </span>
+        </div>
+      </AdvancedMarker>
+
+      {isInfoOpen && marker && (
+        <InfoWindow anchor={marker} maxWidth={260} onCloseClick={onCloseInfo}>
+          <div className="p-1 text-slate-900 space-y-1.5 min-w-[190px]">
+            {isSos && (
+              <div className="px-2 py-1 rounded bg-red-600 text-white text-[10px] font-extrabold uppercase tracking-wider">
+                Active SOS Panic Alert
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-bold text-[#10213D]">{guard.name}</p>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                  isSos
+                    ? 'bg-red-100 text-red-700'
+                    : 'bg-emerald-100 text-emerald-800'
+                }`}
+              >
+                {isSos ? 'SOS EMERGENCY' : guard.gpsSource === 'device' ? 'Live GPS' : guard.trackingState}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 font-medium">
+              {guard.locationName} · {guard.postName}
+            </p>
+            <div className="text-[10px] text-slate-500 space-y-0.5 pt-1 border-t border-slate-200">
+              <p>Supervisor: {guard.supervisorName}</p>
+              <p>
+                Update: {guard.lastGpsUpdate}
+                {guard.gpsAccuracyMeters ? ` (±${guard.gpsAccuracyMeters}m)` : ''}
+              </p>
+              <p className="font-mono">
+                {coords.lat.toFixed(5)}, {coords.lng.toFixed(5)}
+              </p>
+            </div>
+          </div>
+        </InfoWindow>
+      )}
+    </>
+  );
+}
+
+function LocationMarkerItem({
+  location,
+  isInfoOpen,
+  onSelect,
+  onCloseInfo,
+}: {
+  location: LocationRecord;
+  isInfoOpen: boolean;
+  onSelect: () => void;
+  onCloseInfo: () => void;
+}) {
+  const [markerRef, marker] = useAdvancedMarkerRef();
+  const rawCoords = getCoords(location.latitude, location.longitude);
+  const coords = isWithinGhana(rawCoords) ? rawCoords : null;
+  if (!coords) return null;
+
+  return (
+    <>
+      <AdvancedMarker
+        ref={markerRef}
+        position={coords}
+        onClick={onSelect}
+        title={`${location.name} (${location.postCode})`}
+        zIndex={100}
+      >
+        <Pin
+          background="#10213D"
+          borderColor="#10A878"
+          glyphColor="#FFFFFF"
+          scale={0.88}
+        />
+      </AdvancedMarker>
+
+      {isInfoOpen && marker && (
+        <InfoWindow anchor={marker} maxWidth={250} onCloseClick={onCloseInfo}>
+          <div className="p-1 text-slate-900 space-y-1 min-w-[180px]">
+            <p className="text-xs font-bold text-[#10213D]">{location.name}</p>
+            <p className="text-[11px] text-slate-600">{location.address}</p>
+            <div className="text-[10px] text-slate-500 pt-1 border-t border-slate-200 space-y-0.5">
+              <p>Client: {location.clientName}</p>
+              <p>
+                Guards: {location.onDutyCount}/{location.assignedGuardsCount} on duty
+              </p>
+              <p className="font-mono">
+                {coords.lat.toFixed(5)}, {coords.lng.toFixed(5)}
+              </p>
+            </div>
+          </div>
+        </InfoWindow>
+      )}
+    </>
+  );
+}
+
+function ApiLoadMonitor({ onAuthError }: { onAuthError: () => void }) {
+  const status = useApiLoadingStatus();
+  useEffect(() => {
+    if (status === APILoadingStatus.AUTH_FAILURE || status === APILoadingStatus.FAILED) {
+      onAuthError();
+    }
+  }, [status, onAuthError]);
+  return null;
+}
+
 export function OperationsMap({
   guards,
+  locations = [],
   selectedGuardId,
+  sosGuardIds = [],
   onSelectGuard,
+  onUpdateLocationCoords,
+  realtimeConnected = false,
   heightClass = 'h-72',
   showLegend = true,
 }: OperationsMapProps) {
-  const [zoom, setZoom] = useState(1);
+  const { theme } = useTheme();
+  const apiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
+  const sosGuardSet = useMemo(() => new Set(sosGuardIds), [sosGuardIds]);
 
-  const handleZoomIn = () => setZoom((z) => Math.min(1.6, Number((z + 0.15).toFixed(2))));
-  const handleZoomOut = () => setZoom((z) => Math.max(0.85, Number((z - 0.15).toFixed(2))));
-  const handleReset = () => setZoom(1);
+  const [mapType, setMapType] = useState<GoogleMapTypeId>('roadmap');
+  const [openGuardInfoId, setOpenGuardInfoId] = useState<string | null>(null);
+  const [openLocationInfoId, setOpenLocationInfoId] = useState<string | null>(null);
+  const [fitTrigger, setFitTrigger] = useState(0);
+  const [panTarget, setPanTarget] = useState<{
+    lat: number;
+    lng: number;
+    zoom?: number;
+    seq: number;
+  } | null>(null);
+  const [pinLocationId, setPinLocationId] = useState<string>('');
+  const [pinSaving, setPinSaving] = useState(false);
+  const [mapLoadError, setMapLoadError] = useState(false);
+
+  const guardsWithCoords = useMemo(
+    () => guards.filter((g) => isWithinGhana(getCoords(g.latitude, g.longitude))),
+    [guards],
+  );
+
+  const locationsWithCoords = useMemo(
+    () => locations.filter((l) => isWithinGhana(getCoords(l.latitude, l.longitude))),
+    [locations],
+  );
+
+  const allPoints = useMemo(() => {
+    const pts: Array<{ lat: number; lng: number }> = [];
+    for (const g of guardsWithCoords) {
+      const c = getCoords(g.latitude, g.longitude);
+      if (isWithinGhana(c)) pts.push(c);
+    }
+    for (const l of locationsWithCoords) {
+      const c = getCoords(l.latitude, l.longitude);
+      if (isWithinGhana(c)) pts.push(c);
+    }
+    return pts;
+  }, [guardsWithCoords, locationsWithCoords]);
+
+  const pointsKey = useMemo(
+    () => allPoints.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join('|'),
+    [allPoints],
+  );
+
+  const selectedGuard = useMemo(
+    () => guardsWithCoords.find((g) => g.id === selectedGuardId) ?? null,
+    [guardsWithCoords, selectedGuardId],
+  );
+
+  const selectedCoord = selectedGuard
+    ? getCoords(selectedGuard.latitude, selectedGuard.longitude)
+    : null;
+
+  const selectedCoordKey = selectedCoord
+    ? `${selectedGuard?.id}:${selectedCoord.lat.toFixed(5)},${selectedCoord.lng.toFixed(5)}`
+    : '';
+
+  const defaultCenter = useMemo(() => {
+    if (allPoints.length > 0) return allPoints[0];
+    return GHANA_DEFAULT_CENTER;
+  }, [allPoints]);
+
+  const handleCenterOnMe = () => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const current = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        if (isWithinGhana(current)) {
+          setPanTarget({
+            lat: current.lat,
+            lng: current.lng,
+            zoom: 15,
+            seq: Date.now(),
+          });
+        } else {
+          setPanTarget({
+            lat: GHANA_DEFAULT_CENTER.lat,
+            lng: GHANA_DEFAULT_CENTER.lng,
+            zoom: 7,
+            seq: Date.now(),
+          });
+        }
+      },
+      () => {
+        // Ignore if user declines geolocation permission
+      },
+      { enableHighAccuracy: true, timeout: 5000 },
+    );
+  };
+
+  const handleMapClick = async (ev: { detail: { latLng?: { lat: number; lng: number } | null } }) => {
+    if (!pinLocationId || !onUpdateLocationCoords || !ev.detail.latLng) return;
+    const { lat, lng } = ev.detail.latLng;
+    setPinSaving(true);
+    try {
+      await onUpdateLocationCoords(pinLocationId, { latitude: lat, longitude: lng });
+      setPinLocationId('');
+    } finally {
+      setPinSaving(false);
+    }
+  };
+
+  const cycleMapType = () => {
+    const order: GoogleMapTypeId[] = ['roadmap', 'hybrid', 'satellite', 'terrain'];
+    const idx = order.indexOf(mapType);
+    setMapType(order[(idx + 1) % order.length]);
+  };
+
+  const unpinnedLocations = useMemo(
+    () => locations.filter((l) => getCoords(l.latitude, l.longitude) === null),
+    [locations],
+  );
 
   return (
     <div className="flex flex-col">
       <div
-        className={`relative w-full ${heightClass} rounded-xl overflow-hidden border border-slate-200 dark:border-[#1E2E4A] bg-[#E8EFF7] dark:bg-[#0D1A30] select-none`}
+        className={`relative w-full ${heightClass} rounded-xl overflow-hidden border border-slate-200 dark:border-[#1E2E4A] bg-[#0D1A30]`}
         data-testid="operations-map"
       >
-        {/* Vector City Grid + River Map Surface */}
-        <div
-          className="absolute inset-0 transition-transform duration-200 ease-out origin-center"
-          style={{ transform: `scale(${zoom})` }}
-        >
-          <svg
-            viewBox="0 0 800 440"
-            className="w-full h-full object-cover"
-            preserveAspectRatio="xMidYMid slice"
-            aria-hidden="true"
-          >
-            {/* Base Urban Zones */}
-            <rect width="800" height="440" className="fill-[#EAF0F6] dark:fill-[#0F1C34]" />
-
-            {/* Park / Campus Green Areas */}
-            <path
-              d="M30 40 L170 40 L150 150 L20 140 Z"
-              className="fill-[#D4EBDD] dark:fill-[#132E33]"
-            />
-            <path
-              d="M570 260 L770 250 L780 410 L550 400 Z"
-              className="fill-[#D4EBDD] dark:fill-[#132E33]"
-            />
-
-            {/* River Bend */}
-            <path
-              d="M-20 110 C180 120, 290 210, 420 280 C520 335, 620 390, 740 460 L820 460 L820 390 C680 330, 560 270, 460 215 C320 140, 210 60, -20 55 Z"
-              className="fill-[#BED8F6] dark:fill-[#163159]"
-            />
-
-            {/* Arterial Roads */}
-            <g className="stroke-white dark:stroke-[#1E3358]" strokeLinecap="round">
-              <path d="M0 95 L800 135" strokeWidth="6" />
-              <path d="M0 245 L800 205" strokeWidth="7" />
-              <path d="M0 355 L800 325" strokeWidth="5" />
-              <path d="M165 0 L195 440" strokeWidth="6" />
-              <path d="M395 0 L375 440" strokeWidth="7" />
-              <path d="M590 0 L620 440" strokeWidth="6" />
-            </g>
-
-            {/* Secondary Street Grid */}
-            <g className="stroke-white/70 dark:stroke-[#182A4A]" strokeWidth="2">
-              <line x1="80" y1="0" x2="95" y2="440" />
-              <line x1="280" y1="0" x2="275" y2="440" />
-              <line x1="490" y1="0" x2="505" y2="440" />
-              <line x1="710" y1="0" x2="725" y2="440" />
-              <line x1="0" y1="165" x2="800" y2="170" />
-              <line x1="0" y1="295" x2="800" y2="280" />
-            </g>
-
-            {/* Sector Labels */}
-            <text
-              x="95"
-              y="72"
-              className="fill-slate-500/70 dark:fill-slate-400/50 text-[11px] font-semibold"
-            >
-              NORTH RIVERFRONT
-            </text>
-            <text
-              x="408"
-              y="185"
-              className="fill-slate-500/70 dark:fill-slate-400/50 text-[11px] font-semibold"
-            >
-              FINANCIAL CORE
-            </text>
-            <text
-              x="595"
-              y="112"
-              className="fill-slate-500/70 dark:fill-slate-400/50 text-[11px] font-semibold"
-            >
-              MIDTOWN EAST
-            </text>
-            <text
-              x="210"
-              y="338"
-              className="fill-slate-500/70 dark:fill-slate-400/50 text-[11px] font-semibold"
-            >
-              WEST CAMPUS
-            </text>
-          </svg>
-
-          {/* Guard Location Markers */}
-          {guards.map((guard) => {
-            const isSelected = guard.id === selectedGuardId;
-            const pinBg =
-              guard.trackingState === 'On Duty'
-                ? 'bg-[#10A878] border-white dark:border-[#0B1324]'
-                : guard.trackingState === 'Location Stale'
-                  ? 'bg-amber-500 border-white dark:border-[#0B1324]'
-                  : 'bg-slate-500 border-white dark:border-[#0B1324]';
-
-            return (
-              <button
-                key={guard.id}
-                type="button"
-                onClick={() => onSelectGuard?.(guard)}
-                aria-label={`${guard.name} at ${guard.locationName} (${guard.trackingState})`}
-                style={{
-                  left: `${guard.mapX}%`,
-                  top: `${guard.mapY}%`,
-                }}
-                className="group absolute -translate-x-1/2 -translate-y-1/2 focus:outline-none z-10"
+        {!apiKey || mapLoadError ? (
+          <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-slate-100 dark:bg-[#0D1A30] text-slate-600 dark:text-slate-300 space-y-2">
+            <MapPin className="w-8 h-8 text-[#10A878]" />
+            <p className="text-sm font-bold text-slate-900 dark:text-white">
+              {!apiKey
+                ? 'Google Maps API Key Required'
+                : 'Unable to Load Google Maps'}
+            </p>
+            <p className="text-xs max-w-md text-slate-500 dark:text-slate-400">
+              {!apiKey
+                ? 'Configure VITE_GOOGLE_MAPS_API_KEY in your environment to render real-time Google Maps guard tracking.'
+                : 'Check your Google Maps Platform API key restrictions or daily quota settings.'}
+            </p>
+          </div>
+        ) : (
+          <APIProvider apiKey={apiKey} libraries={['marker']} language="en" region="GH">
+            <ApiLoadMonitor onAuthError={() => setMapLoadError(true)} />
+            <div style={{ width: '100%', height: '100%' }}>
+              <GoogleMap
+                mapId="DEMO_MAP_ID"
+                defaultCenter={defaultCenter}
+                defaultZoom={allPoints.length > 0 ? 13 : 7}
+                minZoom={6}
+                restriction={GHANA_MAP_RESTRICTION}
+                colorScheme={theme === 'dark' ? ColorScheme.DARK : ColorScheme.LIGHT}
+                mapTypeId={mapType}
+                gestureHandling="greedy"
+                disableDefaultUI={false}
+                streetViewControl={false}
+                mapTypeControl={false}
+                fullscreenControl={false}
+                internalUsageAttributionIds={GMP_ATTRIBUTION_IDS}
+                onClick={(e) => void handleMapClick(e)}
+                style={{ width: '100%', height: '100%' }}
               >
-                {isSelected && (
-                  <span className="absolute -inset-3 rounded-full bg-blue-500/25 border border-blue-400/60" />
-                )}
-                <span
-                  className={`relative flex items-center justify-center w-8 h-8 rounded-full border-2 shadow-md transition-transform duration-150 ${pinBg} ${
-                    isSelected ? 'scale-125 ring-4 ring-blue-500/30' : 'group-hover:scale-110'
-                  }`}
-                >
-                  <MapPin className="w-4 h-4 text-white" />
-                </span>
-                <span className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity absolute left-1/2 -translate-x-1/2 bottom-full mb-2 px-2.5 py-1 rounded-lg bg-[#10213D] text-white text-[11px] font-semibold whitespace-nowrap shadow-lg border border-white/10">
-                  {guard.name} · {guard.locationName}
-                </span>
-              </button>
-            );
-          })}
+                <MapViewportController
+                  pointsKey={pointsKey}
+                  points={allPoints}
+                  selectedCoordKey={selectedCoordKey}
+                  selectedCoord={selectedCoord}
+                  fitTrigger={fitTrigger}
+                  panTarget={panTarget}
+                />
+
+                {locationsWithCoords.map((loc) => (
+                  <LocationMarkerItem
+                    key={`loc-${loc.id}`}
+                    location={loc}
+                    isInfoOpen={openLocationInfoId === loc.id}
+                    onSelect={() => {
+                      setOpenGuardInfoId(null);
+                      setOpenLocationInfoId(loc.id);
+                    }}
+                    onCloseInfo={() => setOpenLocationInfoId(null)}
+                  />
+                ))}
+
+                {guardsWithCoords.map((guard) => (
+                  <GuardMarkerItem
+                    key={guard.id}
+                    guard={guard}
+                    isSelected={guard.id === selectedGuardId}
+                    isSos={sosGuardSet.has(guard.id)}
+                    isInfoOpen={openGuardInfoId === guard.id}
+                    onSelect={() => {
+                      setOpenLocationInfoId(null);
+                      setOpenGuardInfoId(guard.id);
+                      onSelectGuard?.(guard);
+                    }}
+                    onCloseInfo={() => setOpenGuardInfoId(null)}
+                  />
+                ))}
+              </GoogleMap>
+            </div>
+          </APIProvider>
+        )}
+
+        {/* Top-Right Operational Controls */}
+        <div className="absolute top-3 right-3 z-20 flex flex-wrap items-center gap-1.5">
+          {onUpdateLocationCoords && locations.length > 0 && (
+            <div className="flex items-center gap-1 bg-white/95 dark:bg-[#10213D]/95 backdrop-blur-sm border border-slate-200 dark:border-[#24395D] rounded-lg px-2 py-1 shadow-sm">
+              <Crosshair className="w-3.5 h-3.5 text-[#10A878] shrink-0" />
+              <select
+                value={pinLocationId}
+                onChange={(e) => setPinLocationId(e.target.value)}
+                disabled={pinSaving}
+                aria-label="Select station to pin on Google Map"
+                className="bg-transparent text-[11px] font-semibold text-slate-700 dark:text-slate-200 focus:outline-none max-w-[140px]"
+              >
+                <option value="" className="text-slate-900">
+                  {pinSaving ? 'Saving pin...' : 'Pin Station...'}
+                </option>
+                {locations.map((loc) => (
+                  <option key={loc.id} value={loc.id} className="text-slate-900">
+                    {loc.name}
+                    {getCoords(loc.latitude, loc.longitude) ? ' ✓' : ' (No Pin)'}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="flex items-center gap-1 bg-white/95 dark:bg-[#10213D]/95 backdrop-blur-sm border border-slate-200 dark:border-[#24395D] rounded-lg p-1 shadow-sm">
+            <button
+              type="button"
+              onClick={cycleMapType}
+              title={`Map layer: ${mapType}`}
+              aria-label={`Switch map type (current ${mapType})`}
+              className="px-2 py-1 rounded hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 capitalize"
+            >
+              <Layers className="w-3.5 h-3.5 text-[#10A878]" />
+              <span>{mapType}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setFitTrigger((c) => c + 1)}
+              title={allPoints.length > 0 ? 'Fit active markers in Ghana' : 'Reset to Ghana view'}
+              aria-label="Fit markers or reset Ghana map view"
+              className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200"
+            >
+              <LocateFixed className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleCenterOnMe}
+              title="Center on my current location (within Ghana)"
+              aria-label="Center on my location"
+              className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200"
+            >
+              <Navigation className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
-        {/* Map Zoom Controls */}
-        <div className="absolute top-3 right-3 z-20 flex flex-col gap-1 bg-white/90 dark:bg-[#10213D]/90 backdrop-blur-sm border border-slate-200 dark:border-[#24395D] rounded-lg p-1 shadow-sm">
-          <button
-            type="button"
-            onClick={handleZoomIn}
-            aria-label="Zoom in map"
-            className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200"
-          >
-            <ZoomIn className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={handleZoomOut}
-            aria-label="Zoom out map"
-            className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200"
-          >
-            <ZoomOut className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={handleReset}
-            aria-label="Reset map zoom"
-            className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200"
-          >
-            <RotateCcw className="w-4 h-4" />
-          </button>
-        </div>
+        {/* Pinning instruction pill */}
+        {pinLocationId && (
+          <div className="absolute top-14 left-3 right-3 sm:right-auto z-20 px-3 py-1.5 rounded-lg bg-[#10A878] text-white text-xs font-bold shadow-lg flex items-center gap-2">
+            <Crosshair className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              Click on the Ghana map to pin{' '}
+              {locations.find((l) => l.id === pinLocationId)?.name ?? 'station'} coordinates
+            </span>
+            <button
+              type="button"
+              onClick={() => setPinLocationId('')}
+              className="ml-2 underline text-[11px] font-semibold"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
 
-        <div className="absolute bottom-3 left-3 z-20 px-2.5 py-1 rounded-md bg-[#10213D]/85 text-white text-[11px] font-medium backdrop-blur-sm">
-          Active Duty Tracking · {guards.length} Guards Visible
+        {/* Helpful empty-coordinates notice when sites/guards exist without GPS fix yet */}
+        {apiKey && !mapLoadError && allPoints.length === 0 && (guards.length > 0 || unpinnedLocations.length > 0) && !pinLocationId && (
+          <div className="absolute top-3 left-3 z-20 max-w-xs px-3 py-2 rounded-lg bg-[#10213D]/90 text-white text-[11px] backdrop-blur-sm border border-white/10 space-y-1">
+            <p className="font-bold text-emerald-300">Ghana Live Operations Map</p>
+            <p className="text-slate-300 leading-snug">
+              Guards appear automatically when reporting On Duty in Ghana with GPS, or select a station in &ldquo;Pin Station...&rdquo; and click the map.
+            </p>
+          </div>
+        )}
+
+        {/* Bottom-Left Live Telemetry Status */}
+        <div className="absolute bottom-3 left-3 z-20 px-2.5 py-1.5 rounded-md bg-[#10213D]/90 text-white text-[11px] font-medium backdrop-blur-sm border border-white/10 flex items-center gap-2">
+          <span className="flex items-center gap-1 text-emerald-300 font-semibold">
+            <Radio className={`w-3 h-3 ${realtimeConnected ? 'animate-pulse' : 'opacity-50'}`} />
+            <span>Ghana · {realtimeConnected ? 'Realtime' : 'Syncing'}</span>
+          </span>
+          <span className="text-white/40">·</span>
+          <span>
+            {guards.length} On Duty ({guardsWithCoords.filter((g) => g.gpsSource === 'device').length} Live GPS)
+          </span>
         </div>
       </div>
 
       {showLegend && (
         <div className="flex flex-wrap items-center gap-5 mt-3 text-xs font-medium text-slate-600 dark:text-slate-300">
+          {sosGuardSet.size > 0 && (
+            <div className="flex items-center gap-2 text-red-600 dark:text-red-400 font-bold">
+              <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-ping" aria-hidden="true" />
+              <span>Active SOS Panic ({sosGuardSet.size})</span>
+            </div>
+          )}
           <div className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-[#10A878]" aria-hidden="true" />
-            <span>On Duty</span>
+            <span>On Duty · Live GPS</span>
           </div>
           <div className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-amber-500" aria-hidden="true" />
             <span>Location Stale</span>
           </div>
           <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-slate-500" aria-hidden="true" />
-            <span>Location Unavailable</span>
+            <span className="w-2.5 h-2.5 rounded-full bg-[#10213D] ring-2 ring-[#10A878]" aria-hidden="true" />
+            <span>Registered Station</span>
           </div>
         </div>
       )}

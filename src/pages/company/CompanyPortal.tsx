@@ -17,12 +17,18 @@ import {
   Map as MapIcon,
   MapPin,
   Megaphone,
+  MessageSquare,
+  Phone,
+  Radio,
   Search,
   Settings,
   Shield,
   ShieldAlert,
+  Siren,
   UserCheck,
   Users,
+  Volume2,
+  VolumeX,
   ArrowRight,
 } from 'lucide-react';
 import {
@@ -39,12 +45,19 @@ import type { SidebarNavGroup } from '../../components/common/DashboardShell';
 import { KpiCard } from '../../components/common/KpiCard';
 import { OperationsMap } from '../../components/common/OperationsMap';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { UserAvatar } from '../../components/common/UserAvatar';
 import { EmptyState, LoadingSkeleton } from '../../components/common/EmptyState';
 import { CompanySubpages } from './CompanySubpages';
 import { apiRequest } from '../../services/api';
 import { useRealtime } from '../../context/RealtimeContext';
 import { useToast } from '../../context/ToastContext';
-import { filterOnDutyGuardsForLiveMap } from '../../utils/operations';
+import { useSosSiren } from '../../hooks/useSosSiren';
+import {
+  filterOnDutyGuardsForLiveMap,
+  isSosAlertOpen,
+  shouldSoundSosSiren,
+  sortSosAlertsByUrgency,
+} from '../../utils/operations';
 import type {
   ActivityEvent,
   AnnouncementRecord,
@@ -59,6 +72,8 @@ import type {
   NotificationRecord,
   OccurrenceRecord,
   ShiftReportRecord,
+  SmsTransactionRecord,
+  SosAlertRecord,
   SupervisorRecord,
 } from '../../types/guardops';
 import type { CompanyKpiSummary } from '../../utils/operations';
@@ -82,6 +97,39 @@ interface CompanyOverviewPayload {
   supervisors: SupervisorRecord[];
   announcements: AnnouncementRecord[];
   invoices: BillingInvoiceRecord[];
+  smsTransactions: SmsTransactionRecord[];
+  sosAlerts: SosAlertRecord[];
+  smsGatewayConfigured: boolean;
+}
+
+function formatSosElapsed(triggeredIso: string, nowMs: number): string {
+  const start = new Date(triggeredIso).getTime();
+  if (Number.isNaN(start)) return 'Just now';
+  const secs = Math.max(0, Math.floor((nowMs - start) / 1000));
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.floor(secs / 60);
+  const remSecs = secs % 60;
+  if (mins < 60) return `${mins}m ${remSecs}s ago`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m ago`;
+}
+
+function describeSmsOutcome(dispatches: SmsTransactionRecord[]): string {
+  if (!dispatches.length) return '';
+  const delivered = dispatches.filter((d) => d.status === 'sent' || d.status === 'queued');
+  const needsConfig = dispatches.filter((d) => d.status === 'not_configured');
+  const failed = dispatches.filter((d) => d.status === 'failed');
+
+  if (delivered.length === dispatches.length) {
+    return `Real-time SMS sent to ${delivered.map((d) => d.recipientName).join(', ')}.`;
+  }
+  if (needsConfig.length > 0 && delivered.length === 0 && failed.length === 0) {
+    return `SMS logged for ${needsConfig.length} recipient(s) — configure SASUSYNC_API_KEY & SASUSYNC_SENDER_ID to send live carrier SMS.`;
+  }
+  if (failed.length > 0) {
+    return `${delivered.length} SMS sent; ${failed.length} failed (${failed[0].errorReason ?? 'Gateway error'}).`;
+  }
+  return `${delivered.length} SMS sent, ${needsConfig.length} pending SMS credentials.`;
 }
 
 export function CompanyPortal() {
@@ -92,6 +140,9 @@ export function CompanyPortal() {
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [opsTab, setOpsTab] = useState<'schedules' | 'verification' | 'alerts' | 'reports'>('schedules');
+  const [sirenMuted, setSirenMuted] = useState(false);
+  const [sosBusyId, setSosBusyId] = useState<string | null>(null);
+  const [sosNowMs, setSosNowMs] = useState(() => Date.now());
 
   // Full Live Map Filters
   const [mapSearch, setMapSearch] = useState('');
@@ -107,9 +158,12 @@ export function CompanyPortal() {
       ]);
       setData(overview);
       setNotifications(notifRes.notifications);
-      if (!selectedMapGuard && overview.liveMapGuards.length > 0) {
-        setSelectedMapGuard(overview.liveMapGuards[0]);
-      }
+      setSelectedMapGuard((prev) => {
+        if (prev) {
+          return overview.liveMapGuards.find((g) => g.id === prev.id) ?? overview.liveMapGuards[0] ?? null;
+        }
+        return overview.liveMapGuards[0] ?? null;
+      });
     } catch (err) {
       showToast({
         title: 'Unable to load company operations',
@@ -119,13 +173,115 @@ export function CompanyPortal() {
     } finally {
       setLoading(false);
     }
-  }, [period, selectedMapGuard, showToast]);
+  }, [period, showToast]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
-  useRealtime((event) => {
+  const { connected: realtimeConnected } = useRealtime((event, payload) => {
+    if (event === 'guard:location' && payload && typeof payload === 'object') {
+      const updatedGuard = payload as GuardRecord;
+      setData((prev) => {
+        if (!prev) return prev;
+        const exists = prev.allGuards.some((g) => g.id === updatedGuard.id);
+        if (!exists) return prev;
+        const nextAll = prev.allGuards.map((g) => (g.id === updatedGuard.id ? updatedGuard : g));
+        const nextLive = filterOnDutyGuardsForLiveMap(nextAll, '', 'all', 'all');
+        return {
+          ...prev,
+          allGuards: nextAll,
+          liveMapGuards: nextLive,
+        };
+      });
+      setSelectedMapGuard((prev) => (prev?.id === updatedGuard.id ? updatedGuard : prev));
+      return;
+    }
+
+    if (event === 'location:updated' && payload && typeof payload === 'object') {
+      const updatedLoc = payload as LocationRecord;
+      setData((prev) => {
+        if (!prev) return prev;
+        if (!prev.locations.some((l) => l.id === updatedLoc.id)) return prev;
+        const nextLocations = prev.locations.map((l) => (l.id === updatedLoc.id ? updatedLoc : l));
+        return {
+          ...prev,
+          locations: nextLocations,
+          topLocations: nextLocations.slice(0, 5),
+        };
+      });
+      return;
+    }
+
+    if (event === 'sms:dispatched' && payload && typeof payload === 'object') {
+      const tx = payload as SmsTransactionRecord;
+      setData((prev) => {
+        if (!prev) return prev;
+        if (prev.companyProfile && tx.companyId !== prev.companyProfile.id) return prev;
+        const alreadyExists = prev.smsTransactions.some((item) => item.id === tx.id);
+        const nextSms = alreadyExists
+          ? prev.smsTransactions.map((item) => (item.id === tx.id ? tx : item))
+          : [tx, ...prev.smsTransactions].slice(0, 50);
+        return {
+          ...prev,
+          smsTransactions: nextSms,
+        };
+      });
+      return;
+    }
+
+    if (event === 'sos:triggered' && payload && typeof payload === 'object') {
+      const alert = payload as SosAlertRecord;
+      setData((prev) => {
+        if (!prev) return prev;
+        if (prev.companyProfile && alert.companyId !== prev.companyProfile.id) return prev;
+        const exists = prev.sosAlerts.some((item) => item.id === alert.id);
+        const nextAlerts = sortSosAlertsByUrgency(
+          exists
+            ? prev.sosAlerts.map((item) => (item.id === alert.id ? alert : item))
+            : [alert, ...prev.sosAlerts],
+        );
+        const matchingGuard = prev.allGuards.find((g) => g.id === alert.guardId);
+        if (matchingGuard) {
+          setSelectedMapGuard(matchingGuard);
+        }
+        return {
+          ...prev,
+          sosAlerts: nextAlerts,
+        };
+      });
+      setSirenMuted(false);
+      showToast({
+        title: `SOS PANIC ALERT — ${alert.guardName}`,
+        description: `${alert.locationName} (${alert.postName})${
+          alert.latitude !== undefined && alert.longitude !== undefined
+            ? ` · ${alert.latitude.toFixed(5)}, ${alert.longitude.toFixed(5)}`
+            : ''
+        }`,
+        tone: 'error',
+      });
+      return;
+    }
+
+    if (event === 'sos:updated' && payload && typeof payload === 'object') {
+      const updatedAlert = payload as SosAlertRecord;
+      setData((prev) => {
+        if (!prev) return prev;
+        if (prev.companyProfile && updatedAlert.companyId !== prev.companyProfile.id) return prev;
+        const exists = prev.sosAlerts.some((item) => item.id === updatedAlert.id);
+        const nextAlerts = sortSosAlertsByUrgency(
+          exists
+            ? prev.sosAlerts.map((item) => (item.id === updatedAlert.id ? updatedAlert : item))
+            : [updatedAlert, ...prev.sosAlerts],
+        );
+        return {
+          ...prev,
+          sosAlerts: nextAlerts,
+        };
+      });
+      return;
+    }
+
     if (
       event.startsWith('duty:') ||
       event.startsWith('guard:') ||
@@ -140,6 +296,148 @@ export function CompanyPortal() {
       void loadData();
     }
   });
+
+  const openSosAlerts = useMemo(
+    () => sortSosAlertsByUrgency((data?.sosAlerts ?? []).filter(isSosAlertOpen)),
+    [data?.sosAlerts],
+  );
+
+  const sosGuardIds = useMemo(
+    () => Array.from(new Set(openSosAlerts.map((a) => a.guardId))),
+    [openSosAlerts],
+  );
+
+  const sirenShouldPlay = useMemo(
+    () => shouldSoundSosSiren(data?.sosAlerts ?? []),
+    [data?.sosAlerts],
+  );
+
+  const {
+    sounding: sirenSounding,
+    audioBlocked: sirenAudioBlocked,
+    unlockAudio: unlockSirenAudio,
+  } = useSosSiren({
+    active: sirenShouldPlay,
+    muted: sirenMuted,
+  });
+
+  useEffect(() => {
+    if (openSosAlerts.length === 0) return;
+    const timer = window.setInterval(() => setSosNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [openSosAlerts.length]);
+
+  const handleAcknowledgeSos = async (alertId: string) => {
+    setSosBusyId(alertId);
+    try {
+      const res = await apiRequest<{ alert: SosAlertRecord }>(`/api/company/sos/${alertId}/acknowledge`, {
+        method: 'POST',
+      });
+      setData((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          sosAlerts: sortSosAlertsByUrgency(
+            prev.sosAlerts.map((a) => (a.id === res.alert.id ? res.alert : a)),
+          ),
+        };
+      });
+      showToast({
+        title: `SOS acknowledged for ${res.alert.guardName}`,
+        description: 'Siren silenced for this alert. Dispatch response remains open until resolved.',
+        tone: 'success',
+      });
+    } catch (err) {
+      showToast({
+        title: 'Unable to acknowledge SOS alert',
+        description: err instanceof Error ? err.message : 'Request failed',
+        tone: 'error',
+      });
+    } finally {
+      setSosBusyId(null);
+    }
+  };
+
+  const handleResolveSos = async (alertId: string) => {
+    setSosBusyId(alertId);
+    try {
+      const res = await apiRequest<{ alert: SosAlertRecord }>(`/api/company/sos/${alertId}/resolve`, {
+        method: 'POST',
+      });
+      setData((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          sosAlerts: sortSosAlertsByUrgency(
+            prev.sosAlerts.map((a) => (a.id === res.alert.id ? res.alert : a)),
+          ),
+        };
+      });
+      showToast({
+        title: `SOS resolved for ${res.alert.guardName}`,
+        tone: 'success',
+      });
+      void loadData();
+    } catch (err) {
+      showToast({
+        title: 'Unable to resolve SOS alert',
+        description: err instanceof Error ? err.message : 'Request failed',
+        tone: 'error',
+      });
+    } finally {
+      setSosBusyId(null);
+    }
+  };
+
+  const handleLocateSosGuard = (alert: SosAlertRecord) => {
+    const guardMatch =
+      data?.allGuards.find((g) => g.id === alert.guardId) ?? null;
+    if (guardMatch) {
+      setSelectedMapGuard(guardMatch);
+    }
+    setActiveRoute('live-map');
+  };
+
+  const handleUpdateLocationCoords = useCallback(
+    async (locationId: string, coords: { latitude: number; longitude: number }) => {
+      try {
+        const res = await apiRequest<{ location: LocationRecord; updatedGuards: GuardRecord[] }>(
+          `/api/company/locations/${locationId}/coordinates`,
+          {
+            method: 'POST',
+            body: JSON.stringify(coords),
+          },
+        );
+        setData((prev) => {
+          if (!prev) return prev;
+          const nextLocations = prev.locations.map((l) =>
+            l.id === res.location.id ? res.location : l,
+          );
+          const guardUpdates = new Map(res.updatedGuards.map((g) => [g.id, g]));
+          const nextAll = prev.allGuards.map((g) => guardUpdates.get(g.id) ?? g);
+          return {
+            ...prev,
+            locations: nextLocations,
+            topLocations: nextLocations.slice(0, 5),
+            allGuards: nextAll,
+            liveMapGuards: filterOnDutyGuardsForLiveMap(nextAll, '', 'all', 'all'),
+          };
+        });
+        showToast({
+          title: 'Station pinned on Google Maps',
+          description: `${res.location.name} (${coords.latitude.toFixed(5)}, ${coords.longitude.toFixed(5)})`,
+          tone: 'success',
+        });
+      } catch (err) {
+        showToast({
+          title: 'Unable to save station coordinates',
+          description: err instanceof Error ? err.message : 'Request failed',
+          tone: 'error',
+        });
+      }
+    },
+    [showToast],
+  );
 
   const handleMarkNotificationRead = async (id: string) => {
     await apiRequest(`/api/notifications/${id}/read`, { method: 'POST' });
@@ -170,7 +468,12 @@ export function CompanyPortal() {
       groupLabel: 'Command',
       items: [
         { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-        { id: 'live-map', label: 'Live Map', icon: MapIcon },
+        {
+          id: 'live-map',
+          label: 'Live Map',
+          icon: MapIcon,
+          badgeCount: openSosAlerts.length > 0 ? openSosAlerts.length : undefined,
+        },
         { id: 'analytics', label: 'Analytics', icon: BarChart3 },
       ],
     },
@@ -211,6 +514,11 @@ export function CompanyPortal() {
           icon: Bell,
           badgeCount: notifications.filter((n) => !n.read).length,
         },
+        {
+          id: 'sms-logs',
+          label: 'SMS Dispatch Logs',
+          icon: MessageSquare,
+        },
         { id: 'reports', label: 'Reports', icon: Activity },
         { id: 'billing', label: 'Subscription & Billing', icon: CreditCard },
         { id: 'settings', label: 'Settings', icon: Settings },
@@ -220,13 +528,29 @@ export function CompanyPortal() {
 
   const filteredLiveGuards = useMemo(() => {
     if (!data) return [];
-    return filterOnDutyGuardsForLiveMap(
+    const onDutyFiltered = filterOnDutyGuardsForLiveMap(
       data.allGuards,
       mapSearch,
       mapLocationFilter,
       mapPostFilter,
     );
-  }, [data, mapSearch, mapLocationFilter, mapPostFilter]);
+    const sosSet = new Set(sosGuardIds);
+    const existingIds = new Set(onDutyFiltered.map((g) => g.id));
+    const extraSosGuards = data.allGuards.filter(
+      (g) => sosSet.has(g.id) && !existingIds.has(g.id),
+    );
+    return [...extraSosGuards, ...onDutyFiltered];
+  }, [data, mapSearch, mapLocationFilter, mapPostFilter, sosGuardIds]);
+
+  const dashboardMapGuards = useMemo(() => {
+    if (!data) return [];
+    const sosSet = new Set(sosGuardIds);
+    const existingIds = new Set(data.liveMapGuards.map((g) => g.id));
+    const extraSosGuards = data.allGuards.filter(
+      (g) => sosSet.has(g.id) && !existingIds.has(g.id),
+    );
+    return [...extraSosGuards, ...data.liveMapGuards];
+  }, [data, sosGuardIds]);
 
   const distinctPosts = useMemo(() => {
     if (!data) return [];
@@ -249,6 +573,161 @@ export function CompanyPortal() {
       notifications={notifications}
       onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
     >
+      {/* Active SOS Emergency Siren Banner */}
+      {openSosAlerts.length > 0 && (
+        <section
+          role="alert"
+          aria-live="assertive"
+          className={`mb-5 rounded-2xl border-2 p-4 sm:p-5 shadow-lg transition-colors ${
+            sirenShouldPlay
+              ? 'border-red-500 bg-red-950/95 text-white shadow-red-600/30'
+              : 'border-amber-500/80 bg-amber-950/90 text-white shadow-amber-500/20'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/15">
+            <div className="flex items-center gap-3">
+              <div
+                className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${
+                  sirenShouldPlay ? 'bg-red-600 animate-pulse' : 'bg-amber-600'
+                }`}
+              >
+                <Siren className="w-6 h-6 text-white" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm sm:text-base font-extrabold uppercase tracking-wide">
+                    {sirenShouldPlay ? 'SOS PANIC SIREN ACTIVE' : 'SOS ALERT ACKNOWLEDGED'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-white/15 text-[11px] font-bold">
+                    {openSosAlerts.length} Active {openSosAlerts.length === 1 ? 'Emergency' : 'Emergencies'}
+                  </span>
+                  {sirenShouldPlay && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-600 text-[10px] font-bold uppercase">
+                      <Radio className="w-3 h-3 animate-ping" />
+                      {sirenSounding ? 'Siren Sounding' : sirenMuted ? 'Siren Muted' : 'Audio Ready'}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-red-100/90 mt-0.5">
+                  Instant geo-broadcast received from field guard panic button. Dispatch supervisor or backup immediately.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {sirenShouldPlay && sirenAudioBlocked && !sirenMuted && (
+                <button
+                  type="button"
+                  onClick={() => void unlockSirenAudio()}
+                  className="px-3 py-2 rounded-lg bg-white text-red-700 hover:bg-red-50 text-xs font-extrabold flex items-center gap-1.5 shadow-sm"
+                >
+                  <Volume2 className="w-4 h-4" />
+                  Enable Siren Audio
+                </button>
+              )}
+              {sirenShouldPlay && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (sirenMuted) {
+                      setSirenMuted(false);
+                      void unlockSirenAudio();
+                    } else {
+                      setSirenMuted(true);
+                    }
+                  }}
+                  className="px-3 py-2 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-bold flex items-center gap-1.5"
+                >
+                  {sirenMuted ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+                  {sirenMuted ? 'Unmute Siren' : 'Mute Siren'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-3 space-y-2.5">
+            {openSosAlerts.map((alert) => (
+              <div
+                key={alert.id}
+                className="rounded-xl bg-black/30 border border-white/15 p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-extrabold text-white">{alert.guardName}</span>
+                    <span className="font-mono-tabular text-[11px] px-1.5 py-0.5 rounded bg-white/10 text-red-100">
+                      {alert.employeeId}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                        alert.status === 'Active'
+                          ? 'bg-red-600 text-white animate-pulse'
+                          : 'bg-amber-500 text-slate-950'
+                      }`}
+                    >
+                      {alert.status}
+                    </span>
+                    <span className="text-[11px] text-red-200 font-mono-tabular">
+                      {formatSosElapsed(alert.triggeredAt, sosNowMs)}
+                    </span>
+                  </div>
+                  <p className="text-xs text-red-100">
+                    Station: <span className="font-semibold text-white">{alert.locationName} · {alert.postName}</span> · Supervisor: <span className="font-semibold text-white">{alert.supervisorName}</span>
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-red-100/90">
+                    <span className="inline-flex items-center gap-1 font-mono-tabular">
+                      <MapPin className="w-3.5 h-3.5 text-red-300" />
+                      {alert.latitude !== undefined && alert.longitude !== undefined
+                        ? `${alert.latitude.toFixed(5)}, ${alert.longitude.toFixed(5)} (${alert.coordSource === 'device' ? 'Live GPS' : 'Station Pin'}${alert.accuracyMeters ? ` ±${alert.accuracyMeters}m` : ''})`
+                        : 'GPS coordinates unavailable'}
+                    </span>
+                    {alert.guardPhone && (
+                      <span className="inline-flex items-center gap-1 font-mono-tabular">
+                        <Phone className="w-3 h-3 text-red-300" />
+                        {alert.guardPhone}
+                      </span>
+                    )}
+                  </div>
+                  {alert.note && (
+                    <p className="text-xs bg-red-900/60 border border-red-400/30 rounded-lg px-2.5 py-1.5 text-white mt-1">
+                      &ldquo;{alert.note}&rdquo;
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleLocateSosGuard(alert)}
+                    className="px-3 py-2 rounded-lg bg-white text-slate-900 hover:bg-slate-100 text-xs font-extrabold flex items-center gap-1.5"
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-red-600" />
+                    Locate on Live Map
+                  </button>
+                  {alert.status === 'Active' && (
+                    <button
+                      type="button"
+                      disabled={sosBusyId === alert.id}
+                      onClick={() => void handleAcknowledgeSos(alert.id)}
+                      className="px-3 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold disabled:opacity-60"
+                    >
+                      {sosBusyId === alert.id ? 'Updating...' : 'Acknowledge & Silence'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={sosBusyId === alert.id}
+                    onClick={() => void handleResolveSos(alert.id)}
+                    className="px-3 py-2 rounded-lg bg-[#10A878] hover:bg-[#0E9369] text-white text-xs font-extrabold disabled:opacity-60"
+                  >
+                    Resolve SOS
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {loading || !data ? (
         <LoadingSkeleton rows={6} />
       ) : activeRoute === 'dashboard' ? (
@@ -349,12 +828,16 @@ export function CompanyPortal() {
                 </button>
               </div>
               <OperationsMap
-                guards={data.liveMapGuards}
+                guards={dashboardMapGuards}
+                locations={data.locations}
                 selectedGuardId={selectedMapGuard?.id}
+                sosGuardIds={sosGuardIds}
                 onSelectGuard={(g) => {
                   setSelectedMapGuard(g);
                   setActiveRoute('live-map');
                 }}
+                onUpdateLocationCoords={handleUpdateLocationCoords}
+                realtimeConnected={realtimeConnected}
                 heightClass="h-72 sm:h-80"
               />
             </section>
@@ -780,8 +1263,12 @@ export function CompanyPortal() {
             <div className={`${cardCls} xl:col-span-8`}>
               <OperationsMap
                 guards={filteredLiveGuards}
+                locations={data.locations}
                 selectedGuardId={selectedMapGuard?.id}
+                sosGuardIds={sosGuardIds}
                 onSelectGuard={setSelectedMapGuard}
+                onUpdateLocationCoords={handleUpdateLocationCoords}
+                realtimeConnected={realtimeConnected}
                 heightClass="h-[460px] lg:h-[540px]"
               />
             </div>
@@ -793,12 +1280,26 @@ export function CompanyPortal() {
                 </h3>
                 {selectedMapGuard && filteredLiveGuards.some((g) => g.id === selectedMapGuard.id) ? (
                   <div className="space-y-4 text-xs">
+                    {sosGuardIds.includes(selectedMapGuard.id) && (
+                      <div className="px-3 py-2 rounded-xl bg-red-600 text-white font-bold flex items-center justify-between gap-2 animate-pulse">
+                        <span className="flex items-center gap-1.5">
+                          <Siren className="w-4 h-4" />
+                          SOS PANIC ACTIVE
+                        </span>
+                        <span className="text-[10px] uppercase tracking-wider">Priority 1</span>
+                      </div>
+                    )}
                     <div className="flex items-center gap-3.5">
-                      <img
+                      <UserAvatar
+                        name={selectedMapGuard.name}
                         src={selectedMapGuard.avatar}
-                        alt={selectedMapGuard.name}
-                        referrerPolicy="no-referrer"
-                        className="w-14 h-14 rounded-full object-cover border-2 border-[#10A878]"
+                        sizeClass="w-14 h-14"
+                        textClass="text-base"
+                        borderClass={`border-2 ${
+                          sosGuardIds.includes(selectedMapGuard.id)
+                            ? 'border-red-500'
+                            : 'border-[#10A878]'
+                        }`}
                       />
                       <div>
                         <p className="text-base font-bold text-slate-900 dark:text-white">
@@ -814,34 +1315,52 @@ export function CompanyPortal() {
                     </div>
 
                     <div className="divide-y divide-slate-100 dark:divide-[#1D2D4A] rounded-xl border border-slate-200 dark:border-[#1E2E4A] bg-slate-50/70 dark:bg-[#0D182D] px-4">
-                      <div className="py-2.5 flex justify-between">
+                      <div className="py-2.5 flex justify-between gap-2">
                         <span className="text-slate-400">Assigned Location</span>
-                        <span className="font-semibold">{selectedMapGuard.locationName}</span>
+                        <span className="font-semibold text-right">{selectedMapGuard.locationName}</span>
                       </div>
-                      <div className="py-2.5 flex justify-between">
+                      <div className="py-2.5 flex justify-between gap-2">
                         <span className="text-slate-400">Assigned Post</span>
-                        <span className="font-semibold">{selectedMapGuard.postName}</span>
+                        <span className="font-semibold text-right">{selectedMapGuard.postName}</span>
                       </div>
-                      <div className="py-2.5 flex justify-between">
+                      <div className="py-2.5 flex justify-between gap-2">
                         <span className="text-slate-400">Supervisor</span>
-                        <span className="font-semibold">{selectedMapGuard.supervisorName}</span>
+                        <span className="font-semibold text-right">{selectedMapGuard.supervisorName}</span>
                       </div>
-                      <div className="py-2.5 flex justify-between">
+                      <div className="py-2.5 flex justify-between gap-2">
                         <span className="text-slate-400">Shift Start</span>
                         <span className="font-mono-tabular font-semibold">
                           {selectedMapGuard.shiftStartTime ?? 'Active'}
                         </span>
                       </div>
-                      <div className="py-2.5 flex justify-between">
+                      <div className="py-2.5 flex justify-between gap-2">
+                        <span className="text-slate-400">Telemetry Source</span>
+                        <span className="font-semibold text-[#10A878]">
+                          {selectedMapGuard.gpsSource === 'device'
+                            ? 'Live Device GPS'
+                            : selectedMapGuard.gpsSource === 'station'
+                              ? 'Station Post Pin'
+                              : 'Awaiting GPS'}
+                        </span>
+                      </div>
+                      <div className="py-2.5 flex justify-between gap-2">
+                        <span className="text-slate-400">Coordinates</span>
+                        <span className="font-mono-tabular font-semibold">
+                          {selectedMapGuard.latitude !== undefined && selectedMapGuard.longitude !== undefined
+                            ? `${selectedMapGuard.latitude.toFixed(5)}, ${selectedMapGuard.longitude.toFixed(5)}`
+                            : 'Not pinned yet'}
+                        </span>
+                      </div>
+                      <div className="py-2.5 flex justify-between gap-2">
                         <span className="text-slate-400">Last GPS Update</span>
                         <span className="font-semibold">{selectedMapGuard.lastGpsUpdate}</span>
                       </div>
-                      <div className="py-2.5 flex justify-between">
+                      <div className="py-2.5 flex justify-between gap-2">
                         <span className="text-slate-400">GPS Accuracy</span>
                         <span className="font-mono-tabular font-semibold">
                           {selectedMapGuard.gpsAccuracyMeters
                             ? `±${selectedMapGuard.gpsAccuracyMeters}m`
-                            : 'Simulated'}
+                            : 'Awaiting fix'}
                         </span>
                       </div>
                     </div>
@@ -901,51 +1420,80 @@ export function CompanyPortal() {
           announcements={data.announcements}
           notifications={notifications}
           invoices={data.invoices}
+          smsTransactions={data.smsTransactions}
+          smsGatewayConfigured={data.smsGatewayConfigured}
           onCreateSupervisor={async (payload) => {
-            await apiRequest('/api/company/supervisors', {
+            const res = await apiRequest<{
+              supervisor: SupervisorRecord;
+              smsDispatch?: SmsTransactionRecord;
+            }>('/api/company/supervisors', {
               method: 'POST',
               body: JSON.stringify(payload),
             });
-            showToast({ title: 'Supervisor registered', tone: 'success' });
+            showToast({
+              title: `Supervisor registered — ${res.supervisor.employeeId}`,
+              description: res.smsDispatch ? describeSmsOutcome([res.smsDispatch]) : undefined,
+              tone: 'success',
+            });
             await loadData();
           }}
           onCreateClient={async (payload) => {
-            const res = await apiRequest<{ client: ClientRecord; location: LocationRecord }>(
-              '/api/company/clients',
-              {
-                method: 'POST',
-                body: JSON.stringify(payload),
-              },
-            );
+            const res = await apiRequest<{
+              client: ClientRecord;
+              location: LocationRecord;
+              smsDispatch?: SmsTransactionRecord;
+            }>('/api/company/clients', {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            });
             showToast({
               title: 'Client account registered',
-              description: `${res.client.name} · ${res.location.name} added`,
+              description: [
+                `${res.client.name} · ${res.location.name} added`,
+                res.smsDispatch ? describeSmsOutcome([res.smsDispatch]) : '',
+              ]
+                .filter(Boolean)
+                .join(' — '),
               tone: 'success',
             });
             await loadData();
             return res;
           }}
           onAssignStation={async (payload) => {
-            const res = await apiRequest<{ location: LocationRecord; supervisor: SupervisorRecord; guard: GuardRecord }>(
-              `/api/company/stations/${payload.locationId}/assign`,
-              {
-                method: 'POST',
-                body: JSON.stringify(payload),
-              },
-            );
+            const res = await apiRequest<{
+              location: LocationRecord;
+              supervisor: SupervisorRecord;
+              guard: GuardRecord;
+              smsDispatches?: SmsTransactionRecord[];
+            }>(`/api/company/stations/${payload.locationId}/assign`, {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            });
             showToast({
               title: 'Supervisor & guard assigned',
-              description: `${res.supervisor.name} & ${res.guard.name} assigned to ${res.location.name}`,
+              description: [
+                `${res.supervisor.name} & ${res.guard.name} assigned to ${res.location.name}`,
+                res.smsDispatches ? describeSmsOutcome(res.smsDispatches) : '',
+              ]
+                .filter(Boolean)
+                .join(' — '),
               tone: 'success',
             });
             await loadData();
           }}
           onCreateGuard={async (payload) => {
-            await apiRequest('/api/company/guards', {
+            const res = await apiRequest<{
+              guard: GuardRecord;
+              smsDispatch?: SmsTransactionRecord;
+            }>('/api/company/guards', {
               method: 'POST',
               body: JSON.stringify(payload),
             });
-            showToast({ title: 'Guard deployed to roster', tone: 'success' });
+            showToast({
+              title: `Guard deployed — ${res.guard.employeeId}`,
+              description: res.smsDispatch ? describeSmsOutcome([res.smsDispatch]) : undefined,
+              tone: 'success',
+            });
             await loadData();
           }}
           onCreateLocation={async (payload) => {
