@@ -282,9 +282,60 @@ export function CompanyPortal() {
       return;
     }
 
+    if (event === 'guard:deleted' && payload && typeof payload === 'object') {
+      const deleted = payload as { id?: string; companyId?: string };
+      if (deleted.id) {
+        setSelectedMapGuard((prev) => (prev?.id === deleted.id ? null : prev));
+        setData((prev) => {
+          if (!prev) return prev;
+          if (prev.companyProfile && deleted.companyId && deleted.companyId !== prev.companyProfile.id) {
+            return prev;
+          }
+          const nextAll = prev.allGuards.filter((g) => g.id !== deleted.id);
+          const nextLive = prev.liveMapGuards.filter((g) => g.id !== deleted.id);
+          return {
+            ...prev,
+            allGuards: nextAll,
+            liveMapGuards: nextLive,
+          };
+        });
+      }
+      void loadData();
+      return;
+    }
+
+    if (event === 'supervisor:deleted' && payload && typeof payload === 'object') {
+      const deleted = payload as { id?: string; companyId?: string };
+      if (deleted.id) {
+        setData((prev) => {
+          if (!prev) return prev;
+          if (prev.companyProfile && deleted.companyId && deleted.companyId !== prev.companyProfile.id) {
+            return prev;
+          }
+          return {
+            ...prev,
+            supervisors: prev.supervisors.filter((s) => s.id !== deleted.id),
+            locations: prev.locations.map((l) =>
+              l.supervisorId === deleted.id
+                ? { ...l, supervisorId: '', supervisorName: 'Unassigned' }
+                : l,
+            ),
+            allGuards: prev.allGuards.map((g) =>
+              g.supervisorId === deleted.id
+                ? { ...g, supervisorId: '', supervisorName: 'Unassigned' }
+                : g,
+            ),
+          };
+        });
+      }
+      void loadData();
+      return;
+    }
+
     if (
       event.startsWith('duty:') ||
       event.startsWith('guard:') ||
+      event.startsWith('supervisor:') ||
       event.startsWith('location:') ||
       event.startsWith('client:') ||
       event.startsWith('incident:') ||
@@ -1270,6 +1321,7 @@ export function CompanyPortal() {
                 onUpdateLocationCoords={handleUpdateLocationCoords}
                 realtimeConnected={realtimeConnected}
                 heightClass="h-[460px] lg:h-[540px]"
+                gestureHandling="greedy"
               />
             </div>
 
@@ -1426,14 +1478,46 @@ export function CompanyPortal() {
             const res = await apiRequest<{
               supervisor: SupervisorRecord;
               smsDispatch?: SmsTransactionRecord;
+              activationPath?: string;
             }>('/api/company/supervisors', {
               method: 'POST',
               body: JSON.stringify(payload),
             });
             showToast({
               title: `Supervisor registered — ${res.supervisor.employeeId}`,
-              description: res.smsDispatch ? describeSmsOutcome([res.smsDispatch]) : undefined,
+              description: [
+                'Private invite link issued.',
+                res.smsDispatch ? describeSmsOutcome([res.smsDispatch]) : '',
+              ]
+                .filter(Boolean)
+                .join(' '),
               tone: 'success',
+            });
+            await loadData();
+          }}
+          onUpdateSupervisor={async (supervisorId, payload) => {
+            const res = await apiRequest<{ supervisor: SupervisorRecord }>(
+              `/api/company/supervisors/${supervisorId}`,
+              {
+                method: 'PATCH',
+                body: JSON.stringify(payload),
+              },
+            );
+            showToast({
+              title: `Supervisor updated — ${res.supervisor.name}`,
+              description: `${res.supervisor.employeeId} · ${res.supervisor.email} (${res.supervisor.status})`,
+              tone: 'success',
+            });
+            await loadData();
+          }}
+          onDeleteSupervisor={async (sup) => {
+            await apiRequest<{ ok: boolean }>(`/api/company/supervisors/${sup.id}`, {
+              method: 'DELETE',
+            });
+            showToast({
+              title: `Supervisor deleted — ${sup.name}`,
+              description: `${sup.employeeId} has been removed and active sessions signed out.`,
+              tone: 'info',
             });
             await loadData();
           }}
@@ -1485,14 +1569,43 @@ export function CompanyPortal() {
             const res = await apiRequest<{
               guard: GuardRecord;
               smsDispatch?: SmsTransactionRecord;
+              activationPath?: string;
             }>('/api/company/guards', {
               method: 'POST',
               body: JSON.stringify(payload),
             });
             showToast({
-              title: `Guard deployed — ${res.guard.employeeId}`,
-              description: res.smsDispatch ? describeSmsOutcome([res.smsDispatch]) : undefined,
+              title: `Guard registered — ${res.guard.employeeId}`,
+              description: [
+                'Private invite link issued.',
+                res.smsDispatch ? describeSmsOutcome([res.smsDispatch]) : '',
+              ]
+                .filter(Boolean)
+                .join(' '),
               tone: 'success',
+            });
+            await loadData();
+          }}
+          onUpdateGuard={async (guardId, payload) => {
+            const res = await apiRequest<{ guard: GuardRecord }>(`/api/company/guards/${guardId}`, {
+              method: 'PATCH',
+              body: JSON.stringify(payload),
+            });
+            showToast({
+              title: `Guard updated — ${res.guard.name}`,
+              description: `${res.guard.locationName} · ${res.guard.postName} (${res.guard.status})`,
+              tone: 'success',
+            });
+            await loadData();
+          }}
+          onDeleteGuard={async (guard) => {
+            await apiRequest<{ ok: boolean }>(`/api/company/guards/${guard.id}`, {
+              method: 'DELETE',
+            });
+            showToast({
+              title: `Guard deleted — ${guard.name}`,
+              description: `${guard.employeeId} has been removed and active sessions signed out.`,
+              tone: 'info',
             });
             await loadData();
           }}

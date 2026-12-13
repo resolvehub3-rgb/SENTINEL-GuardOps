@@ -19,6 +19,7 @@ import {
   ShieldAlert,
   User,
 } from 'lucide-react';
+import { ChangePasswordCard } from '../../components/common/ChangePasswordCard';
 import { DashboardShell } from '../../components/common/DashboardShell';
 import type { SidebarNavGroup } from '../../components/common/DashboardShell';
 import { KpiCard } from '../../components/common/KpiCard';
@@ -28,6 +29,7 @@ import { Modal } from '../../components/common/Modal';
 import { EmptyState, LoadingSkeleton } from '../../components/common/EmptyState';
 import { ReportReviewModal } from './ReportReviewModal';
 import { apiRequest } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
 import { useRealtime } from '../../context/RealtimeContext';
 import { useToast } from '../../context/ToastContext';
 import type {
@@ -58,6 +60,7 @@ interface SupervisorOverviewPayload {
 }
 
 export function SupervisorPortal() {
+  const { logout } = useAuth();
   const { showToast } = useToast();
   const [activeRoute, setActiveRoute] = useState('dashboard');
   const [data, setData] = useState<SupervisorOverviewPayload | null>(null);
@@ -100,10 +103,24 @@ export function SupervisorPortal() {
     void loadData();
   }, [loadData]);
 
-  useRealtime((event) => {
+  useRealtime((event, payload) => {
+    if (event === 'supervisor:deleted' && payload && typeof payload === 'object') {
+      const deleted = payload as { id?: string };
+      if (deleted.id && deleted.id === data?.supervisor?.id) {
+        showToast({
+          title: 'Account removed',
+          description: 'Your supervisor profile was deleted by company management.',
+          tone: 'error',
+        });
+        void logout();
+      }
+      return;
+    }
+
     if (
       event.startsWith('duty:') ||
       event.startsWith('guard:') ||
+      event.startsWith('supervisor:') ||
       event.startsWith('location:') ||
       event.startsWith('schedule:') ||
       event.startsWith('occurrence:') ||
@@ -959,32 +976,35 @@ export function SupervisorPortal() {
           )}
         </div>
       ) : (
-        <div className={`${cardCls} max-w-xl space-y-4 text-xs`}>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-            {activeRoute === 'profile' ? 'Supervisor Profile' : 'Supervisor Preferences'}
-          </h2>
-          <div className="flex items-center gap-3.5">
-            <UserAvatar
-              name={data.supervisor.name}
-              src={data.supervisor.avatar}
-              sizeClass="w-14 h-14"
-              textClass="text-base"
-              borderClass="border-2 border-[#10A878]"
-            />
-            <div>
-              <p className="text-base font-bold">{data.supervisor.name}</p>
-              <p className="text-slate-400">{data.supervisor.title} · {data.supervisor.employeeId}</p>
+        <div className="space-y-5 max-w-xl">
+          <div className={`${cardCls} space-y-4 text-xs`}>
+            <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+              {activeRoute === 'profile' ? 'Supervisor Profile' : 'Supervisor Preferences'}
+            </h2>
+            <div className="flex items-center gap-3.5">
+              <UserAvatar
+                name={data.supervisor.name}
+                src={data.supervisor.avatar}
+                sizeClass="w-14 h-14"
+                textClass="text-base"
+                borderClass="border-2 border-[#10A878]"
+              />
+              <div>
+                <p className="text-base font-bold">{data.supervisor.name}</p>
+                <p className="text-slate-400">{data.supervisor.title} · {data.supervisor.employeeId}</p>
+              </div>
+            </div>
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={() => setSettingsSaved(true)}
+                className="px-4 py-2 rounded-lg bg-[#10A878] text-white font-semibold"
+              >
+                {settingsSaved ? 'Preferences Saved' : 'Save Notification Preferences'}
+              </button>
             </div>
           </div>
-          <div className="pt-2">
-            <button
-              type="button"
-              onClick={() => setSettingsSaved(true)}
-              className="px-4 py-2 rounded-lg bg-[#10A878] text-white font-semibold"
-            >
-              {settingsSaved ? 'Preferences Saved' : 'Save Notification Preferences'}
-            </button>
-          </div>
+          <ChangePasswordCard />
         </div>
       )}
 

@@ -14,6 +14,7 @@ import { BrandLogo } from '../components/common/BrandLogo';
 import { ScrollReveal } from '../components/common/ScrollMotion';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { ApiError } from '../services/api';
 import { usePageMeta } from '../utils/seo';
 
 export function LoginPage() {
@@ -23,22 +24,29 @@ export function LoginPage() {
   );
   const { loginWithCredentials } = useAuth();
   const { theme, toggleTheme } = useTheme();
-  const [email, setEmail] = useState('');
+
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [submitting, setSubmitting] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    setSubmitting('form');
+    setSubmitting(true);
     try {
-      await loginWithCredentials(email, password);
+      await loginWithCredentials(identifier, password);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to sign in');
+      if (err instanceof ApiError && err.code === 'PASSWORD_SETUP_REQUIRED') {
+        setError(
+          'Your account is waiting for password setup. Please open the private invite link sent to you via SMS (or ask your company owner to share your invite link) to create your password first.',
+        );
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to sign in');
+      }
     } finally {
-      setSubmitting(null);
+      setSubmitting(false);
     }
   };
 
@@ -79,7 +87,7 @@ export function LoginPage() {
               Sign in to Sentinel GuardOps
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Authorized security operations access
+              Company owners, supervisors, and guards sign in here
             </p>
           </div>
 
@@ -92,23 +100,23 @@ export function LoginPage() {
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSignIn} className="space-y-4">
             <div>
               <label
                 htmlFor="login-email"
                 className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
               >
-                Work Email
+                Work Email or Employee ID
               </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   id="login-email"
-                  type="email"
+                  type="text"
                   required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@company.com"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  placeholder="name@company.com or GRD-1001"
                   className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-[#24395D] bg-slate-50 dark:bg-[#0D182D] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-[#10A878]"
                 />
               </div>
@@ -145,15 +153,19 @@ export function LoginPage() {
 
             <button
               type="submit"
-              disabled={submitting !== null}
+              disabled={submitting}
               className="w-full h-11 rounded-xl bg-[#10A878] hover:bg-[#0E9369] disabled:opacity-60 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
-              <span>{submitting === 'form' ? 'Signing in...' : 'Sign In'}</span>
+              <span>{submitting ? 'Signing in...' : 'Sign In'}</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
 
           <p className="mt-5 text-center text-xs text-slate-500 dark:text-slate-400">
+            New guard or supervisor? Open your private SMS invite link to set your password.
+          </p>
+
+          <p className="mt-2 text-center text-xs text-slate-500 dark:text-slate-400">
             New security company?{' '}
             <Link to="/register" className="font-bold text-[#10A878] hover:underline">
               Register Your Company

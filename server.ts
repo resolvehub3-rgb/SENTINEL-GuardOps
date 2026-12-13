@@ -13,15 +13,20 @@ import {
   filterOnDutyGuardsForLiveMap,
   isValidSmsPhoneNumber,
   normalizePhoneForSms,
+  resolveShiftWindow,
   sanitizeSosNote,
   sortSosAlertsByUrgency,
   validateClientOnboardingInput,
+  validateGuardUpdateInput,
   validateIncidentInput,
   validateMaintenanceConfigInput,
   validateOccurrenceInput,
+  validatePasswordChangeInput,
   validateReportReviewAction,
+  validateSelfPasswordSetupInput,
   validateShiftCloseInput,
   validateStationAssignmentInput,
+  validateSupervisorUpdateInput,
 } from './src/utils/operations.ts';
 import type {
   AuthUser,
@@ -38,6 +43,7 @@ import type {
   SmsRecipientRole,
   SmsTransactionRecord,
   SosAlertRecord,
+  SupervisorRecord,
   UserRole,
 } from './src/types/guardops.ts';
 
@@ -234,8 +240,8 @@ async function startServer(): Promise<void> {
     }
   }
 
-  function generateTemporaryPasscode(): string {
-    return crypto.randomBytes(4).toString('hex').toUpperCase();
+  function generateActivationToken(): string {
+    return crypto.randomBytes(16).toString('hex');
   }
 
   function makeUserInitials(fullName: string): string {
@@ -249,12 +255,55 @@ async function startServer(): Promise<void> {
     );
   }
 
-  function resolveAppLoginUrl(req: Request): string {
-    if (process.env.APP_URL) return `${process.env.APP_URL.replace(/\/$/, '')}/login`;
+  function resolveAppBaseUrl(req: Request): string {
+    if (process.env.APP_URL) return process.env.APP_URL.replace(/\/$/, '');
     const host = req.get('host');
     const proto = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']).split(',')[0] : req.protocol;
-    if (host) return `${proto || 'https'}://${host}/login`;
-    return '/login';
+    if (host) return `${proto || 'https'}://${host}`;
+    return '';
+  }
+
+  function resolveAppLoginUrl(req: Request): string {
+    const base = resolveAppBaseUrl(req);
+    return base ? `${base}/login` : '/login';
+  }
+
+  function resolveActivationUrl(req: Request, token: string): string {
+    const base = resolveAppBaseUrl(req);
+    return base ? `${base}/activate?token=${token}` : `/activate?token=${token}`;
+  }
+
+  function enrichGuardForCompany(
+    db: ReturnType<typeof dbStore.read>,
+    guard: GuardRecord,
+  ): GuardRecord {
+    const user = db.users.find((u) => u.id === guard.id);
+    const setupRequired = Boolean(user?.passwordSetupRequired);
+    return {
+      ...guard,
+      email: guard.email ?? user?.email,
+      passwordSetupRequired: setupRequired,
+      activationPath:
+        setupRequired && user?.activationToken
+          ? `/activate?token=${user.activationToken}`
+          : undefined,
+    };
+  }
+
+  function enrichSupervisorForCompany(
+    db: ReturnType<typeof dbStore.read>,
+    supervisor: SupervisorRecord,
+  ): SupervisorRecord {
+    const user = db.users.find((u) => u.id === supervisor.id);
+    const setupRequired = Boolean(user?.passwordSetupRequired);
+    return {
+      ...supervisor,
+      passwordSetupRequired: setupRequired,
+      activationPath:
+        setupRequired && user?.activationToken
+          ? `/activate?token=${user.activationToken}`
+          : undefined,
+    };
   }
 
   async function dispatchRealTimeSms(params: {
@@ -422,17 +471,211 @@ async function startServer(): Promise<void> {
   app.post('/api/auth/login', (req, res) => {
     const { email, password } = req.body as { email?: string; password?: string };
     if (!email || !password) {
-      res.status(400).json({ error: 'Email and password are required' });
+      res.status(400).json({ error: 'Work email or Employee ID and password are required' });
       return;
     }
-    const userRecord = dbStore.findUserByEmail(email);
-    if (!userRecord || userRecord.passwordHash !== hashPassword(password)) {
+    const userRecord = dbStore.findUserByIdentifier(email);
+    if (!userRecord) {
       res.status(401).json({ error: 'Invalid credentials' });
       return;
     }
+    if (userRecord.passwordSetupRequired || !userRecord.passwordHash) {
+      res.status(403).json({
+        error: 'Open your private invite link sent via SMS (or shared by your company owner) to create your password first.',
+        code: 'PASSWORD_SETUP_REQUIRED',
+        email: userRecord.email,
+        employeeId: userRecord.employeeId,
+        role: userRecord.role,
+      });
+      return;
+    }
+    if (userRecord.passwordHash !== hashPassword(password)) {
+      res.status(401).json({ error: 'Invalid credentials' });
+      return;
+    }
+    dbStore.mutate((db) => {
+      const pu = db.platformUsers.find(
+        (p) => p.email.toLowerCase() === userRecord.email.toLowerCase(),
+      );
+      if (pu) {
+        pu.status = 'Active';
+        pu.lastLogin = 'Just now';
+      }
+    });
     const safeUser = dbStore.sanitizeUser(userRecord);
     const token = createSessionForUser(safeUser, res);
     res.json({ user: safeUser, token });
+  });
+
+  app.get('/api/auth/activation-info', (req, res) => {
+    const token = String(req.query.token ?? '').trim();
+    if (!token) {
+      res.status(400).json({ error: 'Invite link token is required' });
+      return;
+    }
+    const userRecord = dbStore.findUserByActivationToken(token);
+    if (!userRecord || !userRecord.passwordSetupRequired) {
+      res.status(404).json({ error: 'This invite link is invalid or has already been used.' });
+      return;
+    }
+    res.json({
+      valid: true,
+      account: {
+        name: userRecord.name,
+        email: userRecord.email,
+        employeeId: userRecord.employeeId,
+        role: userRecord.role,
+        companyName: userRecord.companyName,
+        title: userRecord.title,
+      },
+    });
+  });
+
+  app.post('/api/auth/setup-password', (req, res) => {
+    const { token, password, confirmPassword } = req.body as {
+      token?: string;
+      password?: string;
+      confirmPassword?: string;
+    };
+    const validation = validateSelfPasswordSetupInput({
+      token,
+      password,
+      confirmPassword,
+    });
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const cleanToken = token!.trim();
+    const outcome = dbStore.mutate((db) => {
+      const userRecord = db.users.find((u) => u.activationToken === cleanToken);
+
+      if (!userRecord) {
+        return {
+          error: 'Invalid or expired invite link. Ask your company owner to share your invite link again.',
+          status: 404 as const,
+        };
+      }
+
+      if (userRecord.role !== 'guard' && userRecord.role !== 'supervisor') {
+        return {
+          error: 'Invite password setup is only available for guards and supervisors.',
+          status: 403 as const,
+        };
+      }
+
+      if (!userRecord.passwordSetupRequired && userRecord.passwordHash) {
+        return {
+          error: 'Your password is already configured. Please sign in with your email/Employee ID and password.',
+          status: 409 as const,
+        };
+      }
+
+      userRecord.passwordHash = hashPassword(password!);
+      userRecord.passwordSetupRequired = false;
+      userRecord.activationToken = undefined;
+
+      const pu = db.platformUsers.find(
+        (p) => p.email.toLowerCase() === userRecord!.email.toLowerCase(),
+      );
+      if (pu) {
+        pu.status = 'Active';
+        pu.lastLogin = 'Just now';
+      }
+
+      let updatedGuard: GuardRecord | undefined;
+      let updatedSupervisor: SupervisorRecord | undefined;
+
+      if (userRecord.role === 'guard') {
+        const g = db.guards.find((item) => item.id === userRecord!.id);
+        if (g) {
+          if (g.status === 'Pending') {
+            g.status = 'Off Duty';
+          }
+          g.lastActivity = 'Password created & account activated';
+          g.passwordSetupRequired = false;
+          g.activationPath = undefined;
+          updatedGuard = g;
+        }
+      } else if (userRecord.role === 'supervisor') {
+        const s = db.supervisors.find((item) => item.id === userRecord!.id);
+        if (s) {
+          s.passwordSetupRequired = false;
+          s.activationPath = undefined;
+          updatedSupervisor = s;
+        }
+      }
+
+      if (userRecord.companyId) {
+        db.activities.unshift({
+          id: `act-${Date.now()}`,
+          companyId: userRecord.companyId,
+          scope: 'company',
+          type: 'assignment',
+          message: `${userRecord.name} (${userRecord.employeeId ?? userRecord.role}) created portal password & activated account`,
+          timeAgo: 'Just now',
+          createdAt: new Date().toISOString(),
+          statusLabel: 'Activated',
+          tone: 'emerald',
+        });
+      }
+
+      return { userRecord, updatedGuard, updatedSupervisor };
+    });
+
+    if ('error' in outcome) {
+      res.status(outcome.status ?? 400).json({ error: outcome.error });
+      return;
+    }
+
+    if (outcome.updatedGuard) {
+      broadcastEvent('guard:updated', enrichGuardForCompany(dbStore.read(), outcome.updatedGuard));
+    }
+    if (outcome.updatedSupervisor) {
+      broadcastEvent(
+        'supervisor:updated',
+        enrichSupervisorForCompany(dbStore.read(), outcome.updatedSupervisor),
+      );
+    }
+
+    const safeUser = dbStore.sanitizeUser(outcome.userRecord);
+    const sessionToken = createSessionForUser(safeUser, res);
+    res.json({ user: safeUser, token: sessionToken });
+  });
+
+  app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res) => {
+    const { currentPassword, newPassword, confirmPassword } = req.body as {
+      currentPassword?: string;
+      newPassword?: string;
+      confirmPassword?: string;
+    };
+    const validation = validatePasswordChangeInput({
+      currentPassword,
+      newPassword,
+      confirmPassword,
+    });
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+    const userId = req.authUser!.id;
+    const result = dbStore.mutate((db) => {
+      const userRecord = db.users.find((u) => u.id === userId);
+      if (!userRecord) return { error: 'Account not found', status: 404 as const };
+      if (userRecord.passwordHash !== hashPassword(currentPassword!)) {
+        return { error: 'Current password is incorrect', status: 401 as const };
+      }
+      userRecord.passwordHash = hashPassword(newPassword!);
+      userRecord.passwordSetupRequired = false;
+      userRecord.activationToken = undefined;
+      return { ok: true };
+    });
+    if ('error' in result) {
+      res.status(result.status ?? 400).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/auth/register-company', (req, res) => {
@@ -610,12 +853,16 @@ async function startServer(): Promise<void> {
             previous: companyIncidents.filter((inc) => inc.severity === sev && inc.status === 'Resolved').length,
           }));
 
+    const enrichedGuards = companyGuards.map((g) => enrichGuardForCompany(db, g));
+    const enrichedLiveGuards = onDutyGuards.map((g) => enrichGuardForCompany(db, g));
+    const enrichedSupervisors = companySupervisors.map((s) => enrichSupervisorForCompany(db, s));
+
     res.json({
       companyName: companyProfile?.name ?? req.authUser!.companyName ?? 'Company Workspace',
       companyProfile,
       kpis,
-      liveMapGuards: onDutyGuards,
-      allGuards: companyGuards,
+      liveMapGuards: enrichedLiveGuards,
+      allGuards: enrichedGuards,
       locations: companyLocations,
       topLocations,
       recentActivity: companyActivities,
@@ -626,7 +873,7 @@ async function startServer(): Promise<void> {
       attendance: companyAttendance,
       shiftReports: companyShiftReports,
       clients: companyClients,
-      supervisors: companySupervisors,
+      supervisors: enrichedSupervisors,
       announcements: companyAnnouncements,
       invoices: db.invoices.filter((i) => i.companyId === companyId),
       smsTransactions: db.smsTransactions.filter((s) => s.companyId === companyId).slice(0, 50),
@@ -717,7 +964,7 @@ async function startServer(): Promise<void> {
     const companyName = req.authUser!.companyName ?? 'Sentinel GuardOps';
     const normalizedEmail = email.trim().toLowerCase();
     const normalizedPhone = normalizePhoneForSms(phone!);
-    const tempPassword = generateTemporaryPasscode();
+    const activationToken = generateActivationToken();
 
     const outcome = dbStore.mutate((db) => {
       if (db.users.some((u) => u.email.toLowerCase() === normalizedEmail)) {
@@ -726,7 +973,7 @@ async function startServer(): Promise<void> {
       const nextNum = db.supervisors.length + 1;
       const empId = `SUP-${String(nextNum).padStart(3, '0')}`;
       const supId = `sup-${Date.now()}`;
-      const newSup = {
+      const newSup: SupervisorRecord = {
         id: supId,
         companyId,
         name: name.trim(),
@@ -737,14 +984,19 @@ async function startServer(): Promise<void> {
         assignedLocations: [],
         assignedGuardsCount: 0,
         avgResponseMinutes: 0,
-        status: 'Active' as const,
+        status: 'Active',
+        passwordSetupRequired: true,
+        activationPath: `/activate?token=${activationToken}`,
       };
       db.supervisors.unshift(newSup);
       db.users.push({
         id: supId,
         name: newSup.name,
         email: normalizedEmail,
-        passwordHash: hashPassword(tempPassword),
+        passwordHash: '',
+        passwordSetupRequired: true,
+        activationToken,
+        phone: normalizedPhone,
         role: 'supervisor',
         companyId,
         companyName,
@@ -758,18 +1010,18 @@ async function startServer(): Promise<void> {
         email: normalizedEmail,
         role: 'supervisor',
         companyName,
-        status: 'Active',
-        lastLogin: 'Invited via SMS',
+        status: 'Invited',
+        lastLogin: 'Pending Password Setup',
       });
       db.activities.unshift({
         id: `act-${Date.now()}`,
         companyId,
         scope: 'company',
         type: 'assignment',
-        message: `Supervisor registered — ${newSup.name} (${newSup.employeeId})`,
+        message: `Supervisor invited — ${newSup.name} (${newSup.employeeId})`,
         timeAgo: 'Just now',
         createdAt: new Date().toISOString(),
-        statusLabel: 'Active',
+        statusLabel: 'Pending Setup',
         tone: 'blue',
       });
       return { supervisor: newSup };
@@ -781,23 +1033,220 @@ async function startServer(): Promise<void> {
     }
 
     const created = outcome.supervisor;
-    const loginUrl = resolveAppLoginUrl(req);
+    const activationUrl = resolveActivationUrl(req, activationToken);
     const smsDispatch = await dispatchRealTimeSms({
       companyId,
       recipientName: created.name,
       recipientRole: 'supervisor',
       to: created.phone,
       category: 'supervisor_registration',
-      message: `${companyName}: Welcome ${created.name}! You are registered as Regional Supervisor (${created.employeeId}). Sign in at ${loginUrl} | Email: ${created.email} | Temp Password: ${tempPassword}`,
-      messagePreview: `${companyName}: Welcome ${created.name} (${created.employeeId}). Sign in Email: ${created.email} | Temp Password: [SENT VIA SMS]`,
+      message: `${companyName}: Welcome ${created.name} (${created.employeeId})! Open your private invite link to create your Supervisor password: ${activationUrl}`,
+      messagePreview: `${companyName}: Welcome ${created.name} (${created.employeeId}). Invite link dispatched via SMS.`,
     });
 
-    broadcastEvent('guard:created', created);
+    broadcastEvent('supervisor:created', created);
     res.status(201).json({
       supervisor: created,
       smsDispatch,
-      credentials: { email: created.email, tempPassword },
+      activationPath: `/activate?token=${activationToken}`,
     });
+  });
+
+  app.patch('/api/company/supervisors/:id', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+    const supervisorId = req.params.id;
+    const companyId = req.authUser!.companyId ?? '';
+    const body = req.body as {
+      name?: string;
+      email?: string;
+      phone?: string;
+      status?: SupervisorRecord['status'];
+    };
+
+    const validation = validateSupervisorUpdateInput({
+      name: body.name,
+      email: body.email,
+      phone: body.phone,
+      status: body.status,
+    });
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const normalizedEmail = body.email!.trim().toLowerCase();
+    const normalizedPhone = normalizePhoneForSms(body.phone!);
+
+    const result = dbStore.mutate((db) => {
+      const sup = db.supervisors.find((s) => s.id === supervisorId && s.companyId === companyId);
+      if (!sup) return { error: 'Supervisor not found', status: 404 as const };
+
+      if (db.users.some((u) => u.id !== sup.id && u.email.toLowerCase() === normalizedEmail)) {
+        return { error: 'Another user account already uses this email address', status: 409 as const };
+      }
+
+      sup.name = body.name!.trim();
+      sup.email = normalizedEmail;
+      sup.phone = normalizedPhone;
+      if (body.status) {
+        sup.status = body.status;
+      }
+
+      const linkedUser = db.users.find((u) => u.id === sup.id);
+      const oldEmail = linkedUser?.email;
+      if (linkedUser) {
+        linkedUser.name = sup.name;
+        linkedUser.email = normalizedEmail;
+        linkedUser.phone = normalizedPhone;
+        linkedUser.initials = makeUserInitials(sup.name);
+      }
+
+      const pu = db.platformUsers.find(
+        (p) =>
+          (oldEmail && p.email.toLowerCase() === oldEmail.toLowerCase()) ||
+          p.email.toLowerCase() === normalizedEmail,
+      );
+      if (pu) {
+        pu.name = sup.name;
+        pu.email = normalizedEmail;
+      }
+
+      const affectedLocations: LocationRecord[] = [];
+      for (const loc of db.locations) {
+        if (loc.companyId === companyId && loc.supervisorId === sup.id) {
+          loc.supervisorName = sup.name;
+          affectedLocations.push(loc);
+        }
+      }
+      sup.assignedLocations = affectedLocations.map((l) => l.name);
+
+      const affectedGuards: GuardRecord[] = [];
+      for (const guard of db.guards) {
+        if (guard.companyId === companyId && guard.supervisorId === sup.id) {
+          guard.supervisorName = sup.name;
+          affectedGuards.push(enrichGuardForCompany(db, guard));
+          const guardUser = db.users.find((u) => u.id === guard.id);
+          if (guardUser) {
+            guardUser.supervisorName = sup.name;
+          }
+        }
+      }
+      sup.assignedGuardsCount = affectedGuards.length;
+
+      db.activities.unshift({
+        id: `act-${Date.now()}`,
+        companyId,
+        scope: 'company',
+        type: 'assignment',
+        message: `Updated supervisor ${sup.name} (${sup.employeeId})`,
+        timeAgo: 'Just now',
+        createdAt: new Date().toISOString(),
+        statusLabel: 'Updated',
+        tone: 'blue',
+      });
+
+      return {
+        supervisor: enrichSupervisorForCompany(db, sup),
+        affectedLocations,
+        affectedGuards,
+      };
+    });
+
+    if ('error' in result) {
+      res.status(result.status ?? 400).json({ error: result.error });
+      return;
+    }
+
+    broadcastEvent('supervisor:updated', result.supervisor);
+    for (const loc of result.affectedLocations) {
+      broadcastEvent('location:updated', loc);
+    }
+    for (const guard of result.affectedGuards) {
+      broadcastEvent('guard:updated', guard);
+    }
+    res.json({ supervisor: result.supervisor });
+  });
+
+  app.delete('/api/company/supervisors/:id', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+    const supervisorId = req.params.id;
+    const companyId = req.authUser!.companyId ?? '';
+
+    const result = dbStore.mutate((db) => {
+      const idx = db.supervisors.findIndex((s) => s.id === supervisorId && s.companyId === companyId);
+      if (idx === -1) return null;
+
+      const [removed] = db.supervisors.splice(idx, 1);
+      const userIdx = db.users.findIndex((u) => u.id === supervisorId);
+      const removedEmail = userIdx >= 0 ? db.users[userIdx].email.toLowerCase() : removed.email?.toLowerCase();
+      if (userIdx >= 0) {
+        db.users.splice(userIdx, 1);
+      }
+
+      if (removedEmail) {
+        db.platformUsers = db.platformUsers.filter(
+          (pu) => pu.email.toLowerCase() !== removedEmail,
+        );
+      }
+
+      const affectedLocations: LocationRecord[] = [];
+      for (const loc of db.locations) {
+        if (loc.companyId === companyId && loc.supervisorId === supervisorId) {
+          loc.supervisorId = '';
+          loc.supervisorName = 'Unassigned';
+          affectedLocations.push(loc);
+        }
+      }
+
+      const affectedGuards: GuardRecord[] = [];
+      for (const guard of db.guards) {
+        if (guard.companyId === companyId && guard.supervisorId === supervisorId) {
+          guard.supervisorId = '';
+          guard.supervisorName = 'Unassigned';
+          affectedGuards.push(enrichGuardForCompany(db, guard));
+          const guardUser = db.users.find((u) => u.id === guard.id);
+          if (guardUser) {
+            guardUser.supervisorId = '';
+            guardUser.supervisorName = 'Unassigned';
+          }
+        }
+      }
+
+      db.activities.unshift({
+        id: `act-${Date.now()}`,
+        companyId,
+        scope: 'company',
+        type: 'assignment',
+        message: `Removed supervisor ${removed.name} (${removed.employeeId}) from team`,
+        timeAgo: 'Just now',
+        createdAt: new Date().toISOString(),
+        statusLabel: 'Removed',
+        tone: 'amber',
+      });
+
+      return { removed, affectedLocations, affectedGuards };
+    });
+
+    if (!result) {
+      res.status(404).json({ error: 'Supervisor not found' });
+      return;
+    }
+
+    for (const [tok, sess] of sessions.entries()) {
+      if (sess.userId === supervisorId) {
+        sessions.delete(tok);
+      }
+    }
+
+    for (const loc of result.affectedLocations) {
+      broadcastEvent('location:updated', loc);
+    }
+    for (const guard of result.affectedGuards) {
+      broadcastEvent('guard:updated', guard);
+    }
+    broadcastEvent('supervisor:deleted', {
+      id: supervisorId,
+      companyId,
+    });
+    res.json({ ok: true, deletedSupervisorId: supervisorId });
   });
 
   app.post('/api/company/guards', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
@@ -820,7 +1269,7 @@ async function startServer(): Promise<void> {
     const companyId = req.authUser!.companyId ?? '';
     const companyName = req.authUser!.companyName ?? 'Sentinel GuardOps';
     const normalizedPhone = normalizePhoneForSms(phone!);
-    const tempPassword = generateTemporaryPasscode();
+    const activationToken = generateActivationToken();
 
     const result = dbStore.mutate((db) => {
       const companyLocations = db.locations.filter((l) => l.companyId === companyId);
@@ -836,31 +1285,28 @@ async function startServer(): Promise<void> {
       if (db.users.some((u) => u.email.toLowerCase() === guardEmail)) {
         return { error: 'An account with this guard email already exists', status: 409 as const };
       }
-      const shiftWin =
-        shiftType === 'Night'
-          ? '10:00 PM - 06:00 AM'
-          : shiftType === 'Evening'
-            ? '02:00 PM - 10:00 PM'
-            : '06:00 AM - 02:00 PM';
+      const selectedShift: 'Day' | 'Evening' | 'Night' = shiftType ?? 'Day';
+      const shiftWin = resolveShiftWindow(selectedShift);
       const guardId = `grd-${Date.now()}`;
       const newGuard: GuardRecord = {
         id: guardId,
         companyId,
         name: name.trim(),
         employeeId: empId,
+        email: guardEmail,
         avatar: '',
         phone: normalizedPhone,
-        status: 'On Duty',
-        trackingState: 'On Duty',
+        status: 'Pending',
+        trackingState: 'Location Unavailable',
         locationId: loc.id,
         locationName: loc.name,
         postName: postName?.trim() || loc.postCode,
         supervisorId: loc.supervisorId,
         supervisorName: loc.supervisorName || 'Unassigned',
-        shiftType: shiftType ?? 'Day',
+        shiftType: selectedShift,
         shiftWindow: shiftWin,
-        shiftStartTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        lastActivity: 'Assigned & checked in',
+        shiftStartTime: null,
+        lastActivity: 'Invited — pending password setup',
         lastGpsUpdate: loc.latitude !== undefined && loc.longitude !== undefined ? 'Station post' : 'Awaiting GPS',
         gpsAccuracyMeters: loc.latitude !== undefined && loc.longitude !== undefined ? 15 : 0,
         latitude: loc.latitude,
@@ -870,13 +1316,18 @@ async function startServer(): Promise<void> {
         mapX: loc.mapX,
         mapY: loc.mapY,
         attendanceScore: 100,
+        passwordSetupRequired: true,
+        activationPath: `/activate?token=${activationToken}`,
       };
       db.guards.unshift(newGuard);
       db.users.push({
         id: guardId,
         name: newGuard.name,
         email: guardEmail,
-        passwordHash: hashPassword(tempPassword),
+        passwordHash: '',
+        passwordSetupRequired: true,
+        activationToken,
+        phone: normalizedPhone,
         role: 'guard',
         companyId,
         companyName,
@@ -894,8 +1345,8 @@ async function startServer(): Promise<void> {
         email: guardEmail,
         role: 'guard',
         companyName,
-        status: 'Active',
-        lastLogin: 'Invited via SMS',
+        status: 'Invited',
+        lastLogin: 'Pending Password Setup',
       });
 
       const guardsAtLoc = db.guards.filter((g) => g.locationId === loc.id);
@@ -917,11 +1368,11 @@ async function startServer(): Promise<void> {
         companyId,
         scope: 'company',
         type: 'assignment',
-        message: `New guard ${newGuard.name} assigned to ${loc.name}`,
+        message: `Guard ${newGuard.name} (${newGuard.employeeId}) added & invited to ${loc.name}`,
         timeAgo: 'Just now',
         createdAt: new Date().toISOString(),
-        statusLabel: 'Assigned',
-        tone: 'emerald',
+        statusLabel: 'Pending Setup',
+        tone: 'blue',
       });
       return { guard: newGuard, guardEmail };
     });
@@ -931,23 +1382,291 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const loginUrl = resolveAppLoginUrl(req);
+    const activationUrl = resolveActivationUrl(req, activationToken);
     const smsDispatch = await dispatchRealTimeSms({
       companyId,
       recipientName: result.guard.name,
       recipientRole: 'guard',
       to: result.guard.phone,
       category: 'guard_registration',
-      message: `${companyName}: Welcome ${result.guard.name} (${result.guard.employeeId})! Assigned to ${result.guard.locationName} (${result.guard.postName}, ${result.guard.shiftType} Shift). Supervisor: ${result.guard.supervisorName}. Sign in at ${loginUrl} | Email: ${result.guardEmail} | Temp Password: ${tempPassword}`,
-      messagePreview: `${companyName}: Guard ${result.guard.name} (${result.guard.employeeId}) deployed to ${result.guard.locationName}. Email: ${result.guardEmail} | Temp Password: [SENT VIA SMS]`,
+      message: `${companyName}: Welcome ${result.guard.name} (${result.guard.employeeId})! Post: ${result.guard.locationName} (${result.guard.postName}, ${result.guard.shiftType} Shift). Open your private invite link to create your password: ${activationUrl}`,
+      messagePreview: `${companyName}: Guard ${result.guard.name} (${result.guard.employeeId}) added to ${result.guard.locationName}. Invite link dispatched via SMS.`,
     });
 
     broadcastEvent('guard:created', result.guard);
     res.status(201).json({
       guard: result.guard,
       smsDispatch,
-      credentials: { email: result.guardEmail, tempPassword },
+      activationPath: `/activate?token=${activationToken}`,
     });
+  });
+
+  app.patch('/api/company/guards/:id', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+    const guardId = req.params.id;
+    const companyId = req.authUser!.companyId ?? '';
+    const body = req.body as {
+      name?: string;
+      email?: string;
+      phone?: string;
+      locationId?: string;
+      postName?: string;
+      shiftType?: 'Day' | 'Evening' | 'Night';
+      status?: GuardRecord['status'];
+    };
+
+    const validation = validateGuardUpdateInput({
+      name: body.name,
+      email: body.email,
+      phone: body.phone,
+      postName: body.postName,
+      shiftType: body.shiftType,
+      status: body.status,
+    });
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const normalizedPhone = normalizePhoneForSms(body.phone!);
+    const normalizedEmail = body.email?.trim().toLowerCase() || undefined;
+
+    const result = dbStore.mutate((db) => {
+      const guard = db.guards.find((g) => g.id === guardId && g.companyId === companyId);
+      if (!guard) return { error: 'Guard not found', status: 404 as const };
+
+      if (
+        normalizedEmail &&
+        db.users.some((u) => u.id !== guard.id && u.email.toLowerCase() === normalizedEmail)
+      ) {
+        return { error: 'Another user account already uses this email address', status: 409 as const };
+      }
+
+      const previousLocationId = guard.locationId;
+      const previousSupervisorId = guard.supervisorId;
+
+      let targetLoc = db.locations.find(
+        (l) => l.id === (body.locationId || guard.locationId) && l.companyId === companyId,
+      );
+      if (!targetLoc) {
+        return { error: 'Selected security location not found', status: 404 as const };
+      }
+
+      guard.name = body.name!.trim();
+      guard.phone = normalizedPhone;
+      if (normalizedEmail) {
+        guard.email = normalizedEmail;
+      }
+      guard.postName = body.postName!.trim();
+      guard.shiftType = body.shiftType!;
+      guard.shiftWindow = resolveShiftWindow(body.shiftType!);
+
+      if (targetLoc.id !== previousLocationId) {
+        guard.locationId = targetLoc.id;
+        guard.locationName = targetLoc.name;
+        guard.supervisorId = targetLoc.supervisorId;
+        guard.supervisorName = targetLoc.supervisorName || 'Unassigned';
+        guard.mapX = targetLoc.mapX;
+        guard.mapY = targetLoc.mapY;
+        if (guard.gpsSource !== 'device') {
+          guard.latitude = targetLoc.latitude;
+          guard.longitude = targetLoc.longitude;
+          guard.gpsSource =
+            targetLoc.latitude !== undefined && targetLoc.longitude !== undefined
+              ? 'station'
+              : 'none';
+        }
+      }
+
+      if (body.status) {
+        guard.status = body.status;
+        if (body.status === 'On Duty') {
+          guard.trackingState = 'On Duty';
+          if (!guard.shiftStartTime) {
+            guard.shiftStartTime = new Date().toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            });
+          }
+          if (!db.guardActiveShiftIso[guard.id]) {
+            db.guardActiveShiftIso[guard.id] = new Date().toISOString();
+          }
+        } else {
+          guard.trackingState = body.status === 'Late' ? 'Location Stale' : 'Location Unavailable';
+          if (body.status === 'Off Duty' || body.status === 'Pending') {
+            db.guardActiveShiftIso[guard.id] = null;
+          }
+        }
+      }
+
+      guard.lastActivity = `Profile updated by ${req.authUser!.name}`;
+
+      const linkedUser = db.users.find((u) => u.id === guard.id);
+      const oldEmail = linkedUser?.email;
+      if (linkedUser) {
+        linkedUser.name = guard.name;
+        if (normalizedEmail) linkedUser.email = normalizedEmail;
+        linkedUser.phone = normalizedPhone;
+        linkedUser.initials = makeUserInitials(guard.name);
+        linkedUser.assignedPostId = guard.locationId;
+        linkedUser.assignedPostName = `${guard.locationName} — ${guard.postName}`;
+        linkedUser.supervisorId = guard.supervisorId;
+        linkedUser.supervisorName = guard.supervisorName;
+      }
+
+      const pu = db.platformUsers.find(
+        (p) =>
+          (oldEmail && p.email.toLowerCase() === oldEmail.toLowerCase()) ||
+          (normalizedEmail && p.email.toLowerCase() === normalizedEmail),
+      );
+      if (pu) {
+        pu.name = guard.name;
+        if (normalizedEmail) pu.email = normalizedEmail;
+      }
+
+      const affectedLocationIds = new Set([previousLocationId, guard.locationId]);
+      const affectedLocations: LocationRecord[] = [];
+      for (const locId of affectedLocationIds) {
+        const loc = db.locations.find((l) => l.id === locId);
+        if (loc) {
+          const atLoc = db.guards.filter((g) => g.locationId === loc.id);
+          loc.assignedGuardsCount = atLoc.length;
+          loc.onDutyCount = atLoc.filter((g) => g.status === 'On Duty').length;
+          affectedLocations.push(loc);
+        }
+      }
+
+      for (const supId of new Set([previousSupervisorId, guard.supervisorId])) {
+        const sup = db.supervisors.find((s) => s.id === supId);
+        if (sup) {
+          sup.assignedGuardsCount = db.guards.filter((g) => g.supervisorId === sup.id).length;
+        }
+      }
+
+      for (const sch of db.schedules) {
+        if (sch.companyId === companyId) {
+          const idxInSch = sch.assignedGuardIds.indexOf(guard.id);
+          if (idxInSch >= 0) {
+            sch.assignedGuardNames[idxInSch] = guard.name;
+          }
+        }
+      }
+
+      db.activities.unshift({
+        id: `act-${Date.now()}`,
+        companyId,
+        scope: 'company',
+        type: 'assignment',
+        message: `Updated guard ${guard.name} (${guard.employeeId}) — ${guard.locationName} · ${guard.postName}`,
+        timeAgo: 'Just now',
+        createdAt: new Date().toISOString(),
+        statusLabel: 'Updated',
+        tone: 'blue',
+      });
+
+      return { guard: enrichGuardForCompany(db, guard), affectedLocations };
+    });
+
+    if ('error' in result) {
+      res.status(result.status ?? 400).json({ error: result.error });
+      return;
+    }
+
+    broadcastEvent('guard:updated', result.guard);
+    for (const loc of result.affectedLocations) {
+      broadcastEvent('location:updated', loc);
+    }
+    res.json({ guard: result.guard });
+  });
+
+  app.delete('/api/company/guards/:id', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+    const guardId = req.params.id;
+    const companyId = req.authUser!.companyId ?? '';
+
+    const result = dbStore.mutate((db) => {
+      const idx = db.guards.findIndex((g) => g.id === guardId && g.companyId === companyId);
+      if (idx === -1) return null;
+
+      const [removed] = db.guards.splice(idx, 1);
+      const userIdx = db.users.findIndex((u) => u.id === guardId);
+      const removedEmail = userIdx >= 0 ? db.users[userIdx].email.toLowerCase() : removed.email?.toLowerCase();
+      if (userIdx >= 0) {
+        db.users.splice(userIdx, 1);
+      }
+
+      if (removedEmail) {
+        db.platformUsers = db.platformUsers.filter(
+          (pu) => pu.email.toLowerCase() !== removedEmail,
+        );
+      }
+
+      delete db.guardActiveShiftIso[guardId];
+
+      for (const sch of db.schedules) {
+        if (sch.companyId === companyId && sch.assignedGuardIds.includes(guardId)) {
+          const keepIndexes: number[] = [];
+          sch.assignedGuardIds.forEach((id, i) => {
+            if (id !== guardId) keepIndexes.push(i);
+          });
+          sch.assignedGuardIds = keepIndexes.map((i) => sch.assignedGuardIds[i]);
+          sch.assignedGuardNames = keepIndexes
+            .map((i) => sch.assignedGuardNames[i])
+            .filter((n): n is string => Boolean(n));
+        }
+      }
+
+      const loc = db.locations.find((l) => l.id === removed.locationId);
+      if (loc) {
+        const atLoc = db.guards.filter((g) => g.locationId === loc.id);
+        loc.assignedGuardsCount = atLoc.length;
+        loc.onDutyCount = atLoc.filter((g) => g.status === 'On Duty').length;
+      }
+
+      const sup = db.supervisors.find((s) => s.id === removed.supervisorId);
+      if (sup) {
+        sup.assignedGuardsCount = db.guards.filter((g) => g.supervisorId === sup.id).length;
+      }
+
+      const comp = db.companies.find((c) => c.id === companyId);
+      if (comp) {
+        comp.guardsCount = db.guards.filter((g) => g.companyId === companyId).length;
+      }
+
+      db.activities.unshift({
+        id: `act-${Date.now()}`,
+        companyId,
+        scope: 'company',
+        type: 'assignment',
+        message: `Removed guard ${removed.name} (${removed.employeeId}) from roster`,
+        timeAgo: 'Just now',
+        createdAt: new Date().toISOString(),
+        statusLabel: 'Removed',
+        tone: 'amber',
+      });
+
+      return { removed, updatedLocation: loc };
+    });
+
+    if (!result) {
+      res.status(404).json({ error: 'Guard not found' });
+      return;
+    }
+
+    for (const [tok, sess] of sessions.entries()) {
+      if (sess.userId === guardId) {
+        sessions.delete(tok);
+      }
+    }
+
+    if (result.updatedLocation) {
+      broadcastEvent('location:updated', result.updatedLocation);
+    }
+    broadcastEvent('guard:deleted', {
+      id: guardId,
+      companyId,
+      locationId: result.removed.locationId,
+      supervisorId: result.removed.supervisorId,
+    });
+    res.json({ ok: true, deletedGuardId: guardId });
   });
 
   app.post('/api/company/locations', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
@@ -1235,8 +1954,8 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const newSupTempPass = (body.supervisorMode ?? 'existing') === 'new' ? generateTemporaryPasscode() : null;
-    const newGuardTempPass = (body.guardMode ?? 'existing') === 'new' ? generateTemporaryPasscode() : null;
+    const newSupToken = (body.supervisorMode ?? 'existing') === 'new' ? generateActivationToken() : null;
+    const newGuardToken = (body.guardMode ?? 'existing') === 'new' ? generateActivationToken() : null;
 
     const result = dbStore.mutate((db) => {
       const loc = db.locations.find((l) => l.id === locationId && l.companyId === companyId);
@@ -1257,25 +1976,31 @@ async function startServer(): Promise<void> {
           return { error: 'A user account with this supervisor email already exists', status: 409 as const };
         }
         const supId = `sup-${Date.now()}`;
+        const supPhone = normalizePhoneForSms(body.newSupervisorPhone!);
         sup = {
           id: supId,
           companyId: loc.companyId,
           name: body.newSupervisorName!.trim(),
           employeeId: empId,
           email: supEmail,
-          phone: normalizePhoneForSms(body.newSupervisorPhone!),
+          phone: supPhone,
           avatar: '',
           assignedLocations: [],
           assignedGuardsCount: 0,
           avgResponseMinutes: 0,
           status: 'Active',
+          passwordSetupRequired: true,
+          activationPath: `/activate?token=${newSupToken!}`,
         };
         db.supervisors.unshift(sup);
         db.users.push({
           id: supId,
           name: sup.name,
           email: supEmail,
-          passwordHash: hashPassword(newSupTempPass!),
+          passwordHash: '',
+          passwordSetupRequired: true,
+          activationToken: newSupToken!,
+          phone: supPhone,
           role: 'supervisor',
           companyId: loc.companyId,
           companyName,
@@ -1289,8 +2014,8 @@ async function startServer(): Promise<void> {
           email: supEmail,
           role: 'supervisor',
           companyName,
-          status: 'Active',
-          lastLogin: 'Invited via SMS',
+          status: 'Invited',
+          lastLogin: 'Pending Password Setup',
         });
         createdSupervisor = true;
       }
@@ -1298,12 +2023,7 @@ async function startServer(): Promise<void> {
       if (!sup) return { error: 'Supervisor not found', status: 404 as const };
 
       const shiftType: 'Day' | 'Evening' | 'Night' = body.shiftType ?? 'Day';
-      const shiftWin =
-        shiftType === 'Night'
-          ? '10:00 PM - 06:00 AM'
-          : shiftType === 'Evening'
-            ? '02:00 PM - 10:00 PM'
-            : '06:00 AM - 02:00 PM';
+      const shiftWin = resolveShiftWindow(shiftType);
       const schedTimes =
         shiftType === 'Night'
           ? { startTime: '22:00', endTime: '06:00' }
@@ -1325,15 +2045,17 @@ async function startServer(): Promise<void> {
         const empId = `GRD-${nextNum}`;
         const guardEmail = `${empId.toLowerCase()}.${Date.now().toString().slice(-4)}@sentinelguardops.com`;
         const guardId = `grd-${Date.now()}`;
+        const guardPhone = normalizePhoneForSms(body.newGuardPhone!);
         assignedGuard = {
           id: guardId,
           companyId: loc.companyId,
           name: body.newGuardName!.trim(),
           employeeId: empId,
+          email: guardEmail,
           avatar: '',
-          phone: normalizePhoneForSms(body.newGuardPhone!),
-          status: 'On Duty',
-          trackingState: 'On Duty',
+          phone: guardPhone,
+          status: 'Pending',
+          trackingState: 'Location Unavailable',
           locationId: loc.id,
           locationName: loc.name,
           postName: body.postName?.trim() || loc.postCode,
@@ -1341,8 +2063,8 @@ async function startServer(): Promise<void> {
           supervisorName: sup.name,
           shiftType,
           shiftWindow: shiftWin,
-          shiftStartTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          lastActivity: `Assigned to ${loc.name}`,
+          shiftStartTime: null,
+          lastActivity: `Invited to ${loc.name} — pending password setup`,
           lastGpsUpdate: loc.latitude !== undefined && loc.longitude !== undefined ? 'Station post' : 'Awaiting GPS',
           gpsAccuracyMeters: loc.latitude !== undefined && loc.longitude !== undefined ? 15 : 0,
           latitude: loc.latitude,
@@ -1352,13 +2074,18 @@ async function startServer(): Promise<void> {
           mapX: loc.mapX,
           mapY: loc.mapY,
           attendanceScore: 100,
+          passwordSetupRequired: true,
+          activationPath: `/activate?token=${newGuardToken!}`,
         };
         db.guards.unshift(assignedGuard);
         db.users.push({
           id: guardId,
           name: assignedGuard.name,
           email: guardEmail,
-          passwordHash: hashPassword(newGuardTempPass!),
+          passwordHash: '',
+          passwordSetupRequired: true,
+          activationToken: newGuardToken!,
+          phone: guardPhone,
           role: 'guard',
           companyId: loc.companyId,
           companyName,
@@ -1376,8 +2103,8 @@ async function startServer(): Promise<void> {
           email: guardEmail,
           role: 'guard',
           companyName,
-          status: 'Active',
-          lastLogin: 'Invited via SMS',
+          status: 'Invited',
+          lastLogin: 'Pending Password Setup',
         });
         createdGuard = true;
         createdGuardEmail = guardEmail;
@@ -1469,8 +2196,8 @@ async function startServer(): Promise<void> {
 
       return {
         location: loc,
-        supervisor: sup,
-        guard: assignedGuard,
+        supervisor: enrichSupervisorForCompany(db, sup),
+        guard: enrichGuardForCompany(db, assignedGuard),
         schedule: newSchedule,
         parentClient,
         createdSupervisor,
@@ -1484,7 +2211,6 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const loginUrl = resolveAppLoginUrl(req);
     const smsPromises: Array<Promise<SmsTransactionRecord>> = [];
 
     if (result.parentClient && isValidSmsPhoneNumber(result.parentClient.contactPhone)) {
@@ -1501,11 +2227,12 @@ async function startServer(): Promise<void> {
     }
 
     if (isValidSmsPhoneNumber(result.supervisor.phone)) {
+      const supActivateUrl = newSupToken ? resolveActivationUrl(req, newSupToken) : resolveAppLoginUrl(req);
       const supMsg = result.createdSupervisor
-        ? `${companyName}: Welcome ${result.supervisor.name} (${result.supervisor.employeeId})! Assigned to oversee ${result.location.name} (${result.location.clientName}) with Guard ${result.guard.name} (${result.guard.phone || 'N/A'}). Sign in at ${loginUrl} | Email: ${result.supervisor.email} | Temp Password: ${newSupTempPass}`
+        ? `${companyName}: Welcome ${result.supervisor.name} (${result.supervisor.employeeId})! Assigned to oversee ${result.location.name} (${result.location.clientName}) with Guard ${result.guard.name} (${result.guard.phone || 'N/A'}). Open your invite link to create your password: ${supActivateUrl}`
         : `${companyName}: Station assignment — oversee ${result.location.name} (${result.location.address}) with Guard ${result.guard.name} (${result.guard.phone || 'N/A'}) for ${result.guard.shiftType} Shift.`;
       const supPreview = result.createdSupervisor
-        ? `${companyName}: Welcome ${result.supervisor.name} (${result.supervisor.employeeId}) overseeing ${result.location.name}. Email: ${result.supervisor.email} | Temp Password: [SENT VIA SMS]`
+        ? `${companyName}: Supervisor ${result.supervisor.name} (${result.supervisor.employeeId}) assigned to ${result.location.name}. Invite link sent via SMS.`
         : supMsg;
 
       smsPromises.push(
@@ -1522,11 +2249,12 @@ async function startServer(): Promise<void> {
     }
 
     if (isValidSmsPhoneNumber(result.guard.phone)) {
+      const grdActivateUrl = newGuardToken ? resolveActivationUrl(req, newGuardToken) : resolveAppLoginUrl(req);
       const grdMsg = result.createdGuard
-        ? `${companyName}: Welcome ${result.guard.name} (${result.guard.employeeId})! Deployed to ${result.location.name} (${result.guard.postName}, ${result.guard.shiftType} Shift ${result.guard.shiftWindow}). Supervisor: ${result.supervisor.name} (${result.supervisor.phone || 'N/A'}). Sign in at ${loginUrl} | Email: ${result.createdGuardEmail} | Temp Password: ${newGuardTempPass}`
+        ? `${companyName}: Welcome ${result.guard.name} (${result.guard.employeeId})! Assigned to ${result.location.name} (${result.guard.postName}, ${result.guard.shiftType} Shift ${result.guard.shiftWindow}). Supervisor: ${result.supervisor.name} (${result.supervisor.phone || 'N/A'}). Open your invite link to create your password: ${grdActivateUrl}`
         : `${companyName}: Post assignment — ${result.location.name} (${result.guard.postName}), ${result.guard.shiftType} Shift (${result.guard.shiftWindow}). Supervisor: ${result.supervisor.name} (${result.supervisor.phone || 'N/A'}).`;
       const grdPreview = result.createdGuard
-        ? `${companyName}: Guard ${result.guard.name} (${result.guard.employeeId}) deployed to ${result.location.name}. Email: ${result.createdGuardEmail} | Temp Password: [SENT VIA SMS]`
+        ? `${companyName}: Guard ${result.guard.name} (${result.guard.employeeId}) assigned to ${result.location.name}. Invite link sent via SMS.`
         : grdMsg;
 
       smsPromises.push(
@@ -1545,7 +2273,10 @@ async function startServer(): Promise<void> {
     const smsDispatches = await Promise.all(smsPromises);
 
     broadcastEvent('location:assigned', result.location);
-    broadcastEvent('guard:updated', result.guard);
+    if (result.createdSupervisor) {
+      broadcastEvent('supervisor:created', result.supervisor);
+    }
+    broadcastEvent(result.createdGuard ? 'guard:created' : 'guard:updated', result.guard);
     broadcastEvent('schedule:created', result.schedule);
     res.json({
       location: result.location,

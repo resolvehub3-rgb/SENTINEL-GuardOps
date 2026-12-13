@@ -48,6 +48,8 @@ export interface AuthUser {
   assignedPostName?: string;
   supervisorId?: string;
   supervisorName?: string;
+  phone?: string;
+  passwordSetupRequired?: boolean;
 }
 
 export interface ClientRecord {
@@ -106,6 +108,8 @@ export interface SupervisorRecord {
   assignedGuardsCount: number;
   avgResponseMinutes: number;
   status: 'Active' | 'On Leave';
+  passwordSetupRequired?: boolean;
+  activationPath?: string;
 }
 
 export interface GuardRecord {
@@ -113,6 +117,7 @@ export interface GuardRecord {
   companyId: string;
   name: string;
   employeeId: string;
+  email?: string;
   avatar: string;
   phone: string;
   status: GuardDutyStatus;
@@ -137,6 +142,8 @@ export interface GuardRecord {
   gpsSource?: 'device' | 'station' | 'none';
   lastGpsIso?: string | null;
   attendanceScore: number;
+  passwordSetupRequired?: boolean;
+  activationPath?: string;
 }
 
 export interface DutyScheduleRecord {

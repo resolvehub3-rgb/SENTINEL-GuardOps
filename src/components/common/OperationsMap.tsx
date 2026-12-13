@@ -22,18 +22,19 @@ import {
 } from 'lucide-react';
 import { useTheme } from '../../context/ThemeContext';
 import type { GuardRecord, LocationRecord } from '../../types/guardops';
+import {
+  DEFAULT_OPERATIONS_ZOOM,
+  GHANA_BOUNDS,
+  GHANA_DEFAULT_CENTER,
+  MAX_FIT_ZOOM,
+  MIN_OPERATIONAL_ZOOM,
+  MAX_OPERATIONAL_ZOOM,
+  clampOperationalZoom,
+  isWithinGhanaBounds,
+  resolveInitialMapViewport,
+} from '../../utils/operations';
 
 const GMP_ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
-
-// Ghana national bounding box (approx. 4.73°N–11.17°N, 3.25°W–1.18°E with slight coastal/border margin)
-const GHANA_BOUNDS = {
-  north: 11.25,
-  south: 4.65,
-  west: -3.35,
-  east: 1.3,
-};
-
-const GHANA_DEFAULT_CENTER = { lat: 7.95, lng: -1.03 };
 
 const GHANA_MAP_RESTRICTION = {
   latLngBounds: GHANA_BOUNDS,
@@ -55,6 +56,7 @@ interface OperationsMapProps {
   realtimeConnected?: boolean;
   heightClass?: string;
   showLegend?: boolean;
+  gestureHandling?: 'greedy' | 'cooperative';
 }
 
 function isFiniteCoord(v: unknown, min: number, max: number): v is number {
@@ -69,13 +71,7 @@ function getCoords(lat: unknown, lng: unknown): { lat: number; lng: number } | n
 }
 
 function isWithinGhana(coords: { lat: number; lng: number } | null): coords is { lat: number; lng: number } {
-  if (!coords) return false;
-  return (
-    coords.lat >= GHANA_BOUNDS.south &&
-    coords.lat <= GHANA_BOUNDS.north &&
-    coords.lng >= GHANA_BOUNDS.west &&
-    coords.lng <= GHANA_BOUNDS.east
-  );
+  return isWithinGhanaBounds(coords);
 }
 
 interface ViewportControllerProps {
@@ -108,7 +104,8 @@ function MapViewportController({
 
     if (pts.length === 0) {
       if (fitTrigger > 0) {
-        map.fitBounds(GHANA_BOUNDS, 16);
+        map.panTo(GHANA_DEFAULT_CENTER);
+        map.setZoom(DEFAULT_OPERATIONS_ZOOM);
       }
       return;
     }
@@ -117,7 +114,7 @@ function MapViewportController({
       hasAutoFittedRef.current = true;
       if (pts.length === 1) {
         map.panTo(pts[0]);
-        map.setZoom(14);
+        map.setZoom(DEFAULT_OPERATIONS_ZOOM);
       } else {
         let north = -90;
         let south = 90;
@@ -130,6 +127,17 @@ function MapViewportController({
           if (pt.lng < west) west = pt.lng;
         }
         map.fitBounds({ north, south, east, west }, 56);
+        const listener = map.addListener('idle', () => {
+          listener.remove();
+          const currentZoom = map.getZoom();
+          const clamped = clampOperationalZoom(currentZoom, MAX_FIT_ZOOM);
+          if (currentZoom !== clamped) {
+            map.setZoom(clamped);
+          }
+        });
+        return () => {
+          listener.remove();
+        };
       }
     }
   }, [map, pointsKey, fitTrigger]);
@@ -138,9 +146,9 @@ function MapViewportController({
     if (!map || !selectedCoordKey || !selectedRef.current) return;
     if (!isWithinGhana(selectedRef.current)) return;
     map.panTo(selectedRef.current);
-    const currentZoom = map.getZoom() ?? 7;
-    if (currentZoom < 14) {
-      map.setZoom(14);
+    const currentZoom = map.getZoom() ?? MIN_OPERATIONAL_ZOOM;
+    if (currentZoom < DEFAULT_OPERATIONS_ZOOM) {
+      map.setZoom(DEFAULT_OPERATIONS_ZOOM);
     }
   }, [map, selectedCoordKey]);
 
@@ -148,7 +156,7 @@ function MapViewportController({
     if (!map || !panTarget) return;
     map.panTo({ lat: panTarget.lat, lng: panTarget.lng });
     if (panTarget.zoom) {
-      map.setZoom(panTarget.zoom);
+      map.setZoom(clampOperationalZoom(panTarget.zoom));
     }
   }, [map, panTarget]);
 
@@ -207,12 +215,8 @@ function GuardMarkerItem({
           {!isSos && isLiveDevice && (
             <span className="absolute -inset-1.5 rounded-full bg-[#10A878]/35 animate-ping pointer-events-none" />
           )}
-          {isSelected && (
-            <span
-              className={`absolute -inset-2 rounded-full ring-4 pointer-events-none ${
-                isSos ? 'ring-red-400/80' : 'ring-blue-400/50'
-              }`}
-            />
+          {isSelected && isSos && (
+            <span className="absolute -inset-2 rounded-full ring-4 pointer-events-none ring-red-400/80" />
           )}
           <div
             className={`relative flex items-center justify-center w-9 h-9 rounded-full border-2 shadow-lg transition-transform duration-150 ${pinColor} ${
@@ -233,11 +237,11 @@ function GuardMarkerItem({
               className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white ${
                 isSos
                   ? 'bg-red-500 animate-pulse'
-                  : isLiveDevice
+                  : isLiveDevice || guard.status === 'On Duty'
                     ? 'bg-[#10A878]'
                     : guard.trackingState === 'Location Stale'
                       ? 'bg-amber-400'
-                      : 'bg-blue-400'
+                      : 'bg-slate-400'
               }`}
             />
           </div>
@@ -367,6 +371,7 @@ export function OperationsMap({
   realtimeConnected = false,
   heightClass = 'h-72',
   showLegend = true,
+  gestureHandling = 'cooperative',
 }: OperationsMapProps) {
   const { theme } = useTheme();
   const apiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
@@ -427,10 +432,7 @@ export function OperationsMap({
     ? `${selectedGuard?.id}:${selectedCoord.lat.toFixed(5)},${selectedCoord.lng.toFixed(5)}`
     : '';
 
-  const defaultCenter = useMemo(() => {
-    if (allPoints.length > 0) return allPoints[0];
-    return GHANA_DEFAULT_CENTER;
-  }, [allPoints]);
+  const initialViewport = useMemo(() => resolveInitialMapViewport(allPoints), [allPoints]);
 
   const handleCenterOnMe = () => {
     if (typeof navigator === 'undefined' || !('geolocation' in navigator)) return;
@@ -441,14 +443,14 @@ export function OperationsMap({
           setPanTarget({
             lat: current.lat,
             lng: current.lng,
-            zoom: 15,
+            zoom: DEFAULT_OPERATIONS_ZOOM,
             seq: Date.now(),
           });
         } else {
           setPanTarget({
             lat: GHANA_DEFAULT_CENTER.lat,
             lng: GHANA_DEFAULT_CENTER.lng,
-            zoom: 7,
+            zoom: DEFAULT_OPERATIONS_ZOOM,
             seq: Date.now(),
           });
         }
@@ -509,13 +511,14 @@ export function OperationsMap({
             <div style={{ width: '100%', height: '100%' }}>
               <GoogleMap
                 mapId="DEMO_MAP_ID"
-                defaultCenter={defaultCenter}
-                defaultZoom={allPoints.length > 0 ? 13 : 7}
-                minZoom={6}
+                defaultCenter={initialViewport.center}
+                defaultZoom={initialViewport.zoom}
+                minZoom={MIN_OPERATIONAL_ZOOM}
+                maxZoom={MAX_OPERATIONAL_ZOOM}
                 restriction={GHANA_MAP_RESTRICTION}
                 colorScheme={theme === 'dark' ? ColorScheme.DARK : ColorScheme.LIGHT}
                 mapTypeId={mapType}
-                gestureHandling="greedy"
+                gestureHandling={gestureHandling}
                 disableDefaultUI={false}
                 streetViewControl={false}
                 mapTypeControl={false}
@@ -605,7 +608,7 @@ export function OperationsMap({
             <button
               type="button"
               onClick={() => setFitTrigger((c) => c + 1)}
-              title={allPoints.length > 0 ? 'Fit active markers in Ghana' : 'Reset to Ghana view'}
+              title={allPoints.length > 0 ? 'Fit active markers in Ghana' : 'Center on zoomed-in Ghana view'}
               aria-label="Fit markers or reset Ghana map view"
               className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200"
             >
@@ -652,7 +655,7 @@ export function OperationsMap({
         )}
 
         {/* Bottom-Left Live Telemetry Status */}
-        <div className="absolute bottom-3 left-3 z-20 px-2.5 py-1.5 rounded-md bg-[#10213D]/90 text-white text-[11px] font-medium backdrop-blur-sm border border-white/10 flex items-center gap-2">
+        <div className="absolute bottom-8 left-3 z-20 px-2.5 py-1.5 rounded-md bg-[#10213D]/90 text-white text-[11px] font-medium backdrop-blur-sm border border-white/10 flex items-center gap-2">
           <span className="flex items-center gap-1 text-emerald-300 font-semibold">
             <Radio className={`w-3 h-3 ${realtimeConnected ? 'animate-pulse' : 'opacity-50'}`} />
             <span>Ghana · {realtimeConnected ? 'Realtime' : 'Syncing'}</span>

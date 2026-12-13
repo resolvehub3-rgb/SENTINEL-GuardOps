@@ -22,6 +22,7 @@ import {
   Video,
 } from 'lucide-react';
 import { BrandLogo } from '../../components/common/BrandLogo';
+import { ChangePasswordCard } from '../../components/common/ChangePasswordCard';
 import { MotionViewSwitch, ScrollProgressBar } from '../../components/common/ScrollMotion';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { UserAvatar } from '../../components/common/UserAvatar';
@@ -199,6 +200,27 @@ export function GuardMobilePortal() {
           description: 'Command marked your SOS emergency as resolved.',
           tone: 'info',
         });
+      }
+      return;
+    }
+
+    if (event === 'guard:deleted' && payload && typeof payload === 'object') {
+      const deleted = payload as { id?: string };
+      if (deleted.id && deleted.id === state?.guard?.id) {
+        showToast({
+          title: 'Account removed',
+          description: 'Your guard profile was deleted by company management.',
+          tone: 'error',
+        });
+        void logout();
+      }
+      return;
+    }
+
+    if (event === 'guard:updated' && payload && typeof payload === 'object') {
+      const updated = payload as GuardRecord;
+      if (updated.id === state?.guard?.id) {
+        void loadState();
       }
       return;
     }
@@ -1571,6 +1593,7 @@ export function GuardMobilePortal() {
                 </span>
               </div>
             </div>
+            <ChangePasswordCard compact />
             <button
               type="button"
               onClick={() => void logout()}

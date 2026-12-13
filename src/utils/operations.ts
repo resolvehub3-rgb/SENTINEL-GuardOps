@@ -523,7 +523,160 @@ export function sanitizeSosNote(rawNote: unknown): string | undefined {
   return cleaned.slice(0, 280);
 }
 
+export function resolveShiftWindow(shiftType: 'Day' | 'Evening' | 'Night'): string {
+  if (shiftType === 'Night') return '10:00 PM - 06:00 AM';
+  if (shiftType === 'Evening') return '02:00 PM - 10:00 PM';
+  return '06:00 AM - 02:00 PM';
+}
 
+export function validateGuardUpdateInput(input: {
+  name?: string;
+  email?: string;
+  phone?: string;
+  postName?: string;
+  shiftType?: string;
+  status?: string;
+}): { valid: boolean; error?: string } {
+  if (!input.name || input.name.trim().length < 2) {
+    return { valid: false, error: 'Guard full name must be at least 2 characters.' };
+  }
+  if (input.email && input.email.trim()) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email.trim())) {
+      return { valid: false, error: 'Please enter a valid work email address.' };
+    }
+  }
+  if (!isValidSmsPhoneNumber(input.phone)) {
+    return { valid: false, error: 'Please enter a valid guard phone number for SMS alerts.' };
+  }
+  if (!input.postName || input.postName.trim().length < 2) {
+    return { valid: false, error: 'Please enter the assigned post name.' };
+  }
+  if (!input.shiftType || !['Day', 'Evening', 'Night'].includes(input.shiftType)) {
+    return { valid: false, error: 'Please select a valid shift (Day, Evening, or Night).' };
+  }
+  if (
+    input.status &&
+    !['On Duty', 'Off Duty', 'On Break', 'Late', 'Pending'].includes(input.status)
+  ) {
+    return { valid: false, error: 'Please select a valid guard duty status.' };
+  }
+  return { valid: true };
+}
 
+export function validateSupervisorUpdateInput(input: {
+  name?: string;
+  email?: string;
+  phone?: string;
+  status?: string;
+}): { valid: boolean; error?: string } {
+  if (!input.name || input.name.trim().length < 2) {
+    return { valid: false, error: 'Supervisor full name must be at least 2 characters.' };
+  }
+  if (!input.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email.trim())) {
+    return { valid: false, error: 'Please enter a valid work email address.' };
+  }
+  if (!isValidSmsPhoneNumber(input.phone)) {
+    return { valid: false, error: 'Please enter a valid supervisor phone number for SMS alerts.' };
+  }
+  if (input.status && !['Active', 'On Leave'].includes(input.status)) {
+    return { valid: false, error: 'Please select a valid supervisor status (Active or On Leave).' };
+  }
+  return { valid: true };
+}
 
+export function validateSelfPasswordSetupInput(input: {
+  token?: string;
+  password?: string;
+  confirmPassword?: string;
+}): { valid: boolean; error?: string } {
+  if (!input.token || input.token.trim().length < 8) {
+    return {
+      valid: false,
+      error: 'A valid invite link is required to create your portal password.',
+    };
+  }
+  if (!input.password || input.password.length < 8) {
+    return {
+      valid: false,
+      error: 'Password must be at least 8 characters long.',
+    };
+  }
+  if (input.password !== input.confirmPassword) {
+    return {
+      valid: false,
+      error: 'Passwords do not match. Please confirm your password.',
+    };
+  }
+  return { valid: true };
+}
+
+export function validatePasswordChangeInput(input: {
+  currentPassword?: string;
+  newPassword?: string;
+  confirmPassword?: string;
+}): { valid: boolean; error?: string } {
+  if (!input.currentPassword) {
+    return { valid: false, error: 'Please enter your current password.' };
+  }
+  if (!input.newPassword || input.newPassword.length < 8) {
+    return { valid: false, error: 'New password must be at least 8 characters long.' };
+  }
+  if (input.newPassword !== input.confirmPassword) {
+    return { valid: false, error: 'New passwords do not match.' };
+  }
+  if (input.newPassword === input.currentPassword) {
+    return { valid: false, error: 'New password must be different from your current password.' };
+  }
+  return { valid: true };
+}
+
+// Ghana national bounding box (approx. 4.73°N–11.17°N, 3.25°W–1.18°E with slight coastal/border margin)
+export const GHANA_BOUNDS = {
+  north: 11.25,
+  south: 4.65,
+  west: -3.35,
+  east: 1.3,
+} as const;
+
+// Street-level operational center in Accra, Ghana (zoomed in by default)
+export const GHANA_DEFAULT_CENTER = { lat: 5.6037, lng: -0.187 } as const;
+export const DEFAULT_OPERATIONS_ZOOM = 15;
+export const MIN_OPERATIONAL_ZOOM = 12;
+export const MAX_OPERATIONAL_ZOOM = 19;
+export const MAX_FIT_ZOOM = 16;
+
+export function isWithinGhanaBounds(
+  coords: { lat: number; lng: number } | null | undefined,
+): coords is { lat: number; lng: number } {
+  if (!coords) return false;
+  if (!Number.isFinite(coords.lat) || !Number.isFinite(coords.lng)) return false;
+  return (
+    coords.lat >= GHANA_BOUNDS.south &&
+    coords.lat <= GHANA_BOUNDS.north &&
+    coords.lng >= GHANA_BOUNDS.west &&
+    coords.lng <= GHANA_BOUNDS.east
+  );
+}
+
+export function clampOperationalZoom(
+  zoom: number | null | undefined,
+  maxZoom: number = MAX_OPERATIONAL_ZOOM,
+): number {
+  if (typeof zoom !== 'number' || !Number.isFinite(zoom)) {
+    return DEFAULT_OPERATIONS_ZOOM;
+  }
+  return Math.min(maxZoom, Math.max(MIN_OPERATIONAL_ZOOM, zoom));
+}
+
+export function resolveInitialMapViewport(
+  points: ReadonlyArray<{ lat: number; lng: number }>,
+): { center: { lat: number; lng: number }; zoom: number } {
+  const firstGhanaPoint = points.find((pt) => isWithinGhanaBounds(pt));
+  return {
+    center: firstGhanaPoint
+      ? { lat: firstGhanaPoint.lat, lng: firstGhanaPoint.lng }
+      : { lat: GHANA_DEFAULT_CENTER.lat, lng: GHANA_DEFAULT_CENTER.lng },
+    zoom: DEFAULT_OPERATIONS_ZOOM,
+  };
+}
 

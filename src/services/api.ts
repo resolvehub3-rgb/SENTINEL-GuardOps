@@ -2,6 +2,25 @@ import type { AuthUser } from '../types/guardops';
 
 const TOKEN_STORAGE_KEY = 'guardops_auth_token';
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  details?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
 export function getStoredToken(): string | null {
   try {
     return window.localStorage.getItem(TOKEN_STORAGE_KEY);
@@ -43,16 +62,42 @@ export async function apiRequest<T>(
 
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
+    let code: string | undefined;
+    let details: Record<string, unknown> | undefined;
     try {
-      const payload = (await response.json()) as { error?: string };
-      if (payload.error) message = payload.error;
+      const payload = (await response.json()) as Record<string, unknown>;
+      if (typeof payload.error === 'string' && payload.error) {
+        message = payload.error;
+      }
+      if (typeof payload.code === 'string') {
+        code = payload.code;
+      }
+      details = payload;
     } catch {
       // ignore non-json error
     }
-    throw new Error(message);
+    throw new ApiError(message, response.status, code, details);
   }
 
   return (await response.json()) as T;
+}
+
+export interface ActivationAccountInfo {
+  valid: boolean;
+  account: {
+    name: string;
+    email: string;
+    employeeId?: string;
+    role: AuthUser['role'];
+    companyName?: string;
+    title: string;
+  };
+}
+
+export interface SetupPasswordPayload {
+  token: string;
+  password: string;
+  confirmPassword: string;
 }
 
 export const authApi = {
@@ -60,6 +105,24 @@ export const authApi = {
     apiRequest<{ user: AuthUser; token: string }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
+    }),
+  getActivationInfo: (token: string) =>
+    apiRequest<ActivationAccountInfo>(
+      `/api/auth/activation-info?token=${encodeURIComponent(token)}`,
+    ),
+  setupPassword: (payload: SetupPasswordPayload) =>
+    apiRequest<{ user: AuthUser; token: string }>('/api/auth/setup-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  changePassword: (payload: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) =>
+    apiRequest<{ ok: boolean; message: string }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   registerCompany: (payload: {
     companyName: string;

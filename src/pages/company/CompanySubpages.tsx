@@ -3,17 +3,21 @@ import {
   Building2,
   CalendarClock,
   CheckCircle2,
+  Copy,
   CreditCard,
   Download,
   FileCheck2,
   FileText,
+  KeyRound,
   MapPin,
   Megaphone,
   MessageSquare,
+  Pencil,
   Phone,
   Plus,
   Search,
   ShieldAlert,
+  Trash2,
   UserCheck,
   Users,
 } from 'lucide-react';
@@ -30,6 +34,7 @@ import { StatusBadge } from '../../components/common/StatusBadge';
 import { UserAvatar } from '../../components/common/UserAvatar';
 import { Modal } from '../../components/common/Modal';
 import { EmptyState } from '../../components/common/EmptyState';
+import { useToast } from '../../context/ToastContext';
 import {
   ClientRegistrationModal,
   StationTeamAssignModal,
@@ -79,6 +84,16 @@ interface CompanySubpagesProps {
     email: string;
     phone: string;
   }) => Promise<void>;
+  onUpdateSupervisor: (
+    supervisorId: string,
+    payload: {
+      name: string;
+      email: string;
+      phone: string;
+      status: SupervisorRecord['status'];
+    },
+  ) => Promise<void>;
+  onDeleteSupervisor: (supervisor: SupervisorRecord) => Promise<void>;
   onCreateClient: (
     payload: CreateClientPayload,
   ) => Promise<{ client: ClientRecord; location: LocationRecord }>;
@@ -91,6 +106,19 @@ interface CompanySubpagesProps {
     postName: string;
     shiftType: 'Day' | 'Evening' | 'Night';
   }) => Promise<void>;
+  onUpdateGuard: (
+    guardId: string,
+    payload: {
+      name: string;
+      email?: string;
+      phone: string;
+      locationId: string;
+      postName: string;
+      shiftType: 'Day' | 'Evening' | 'Night';
+      status: GuardRecord['status'];
+    },
+  ) => Promise<void>;
+  onDeleteGuard: (guard: GuardRecord) => Promise<void>;
   onCreateLocation: (payload: {
     name: string;
     clientId: string;
@@ -140,9 +168,13 @@ export function CompanySubpages({
   smsTransactions,
   smsGatewayConfigured,
   onCreateSupervisor,
+  onUpdateSupervisor,
+  onDeleteSupervisor,
   onCreateClient,
   onAssignStation,
   onCreateGuard,
+  onUpdateGuard,
+  onDeleteGuard,
   onCreateLocation,
   onCreateSchedule,
   onUpdateIncidentStatus,
@@ -151,6 +183,7 @@ export function CompanySubpages({
   onMarkNotificationRead,
   onExportCsv,
 }: CompanySubpagesProps) {
+  const { showToast } = useToast();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [clientModalOpen, setClientModalOpen] = useState(false);
@@ -166,6 +199,35 @@ export function CompanySubpages({
   const [announceModalOpen, setAnnounceModalOpen] = useState(false);
   const [selectedGuard, setSelectedGuard] = useState<GuardRecord | null>(null);
   const [selectedIncident, setSelectedIncident] = useState<IncidentRecord | null>(null);
+
+  // Guard Edit & Delete Modal State
+  const [editingGuard, setEditingGuard] = useState<GuardRecord | null>(null);
+  const [editGuardName, setEditGuardName] = useState('');
+  const [editGuardEmail, setEditGuardEmail] = useState('');
+  const [editGuardPhone, setEditGuardPhone] = useState('');
+  const [editGuardLoc, setEditGuardLoc] = useState('');
+  const [editGuardPost, setEditGuardPost] = useState('');
+  const [editGuardShift, setEditGuardShift] = useState<'Day' | 'Evening' | 'Night'>('Day');
+  const [editGuardStatus, setEditGuardStatus] = useState<GuardRecord['status']>('Off Duty');
+  const [editGuardError, setEditGuardError] = useState<string | null>(null);
+  const [editGuardSubmitting, setEditGuardSubmitting] = useState(false);
+
+  const [deletingGuard, setDeletingGuard] = useState<GuardRecord | null>(null);
+  const [deleteGuardSubmitting, setDeleteGuardSubmitting] = useState(false);
+  const [settingsGuardSearch, setSettingsGuardSearch] = useState('');
+
+  // Supervisor Edit & Delete Modal State
+  const [editingSupervisor, setEditingSupervisor] = useState<SupervisorRecord | null>(null);
+  const [editSupName, setEditSupName] = useState('');
+  const [editSupEmail, setEditSupEmail] = useState('');
+  const [editSupPhone, setEditSupPhone] = useState('');
+  const [editSupStatus, setEditSupStatus] = useState<SupervisorRecord['status']>('Active');
+  const [editSupError, setEditSupError] = useState<string | null>(null);
+  const [editSupSubmitting, setEditSupSubmitting] = useState(false);
+
+  const [deletingSupervisor, setDeletingSupervisor] = useState<SupervisorRecord | null>(null);
+  const [deleteSupSubmitting, setDeleteSupSubmitting] = useState(false);
+  const [settingsSupervisorSearch, setSettingsSupervisorSearch] = useState('');
 
   // Form States
   const [newSupName, setNewSupName] = useState('');
@@ -205,6 +267,46 @@ export function CompanySubpages({
   const [staleGpsMinutes, setStaleGpsMinutes] = useState('10');
   const [settingsSaved, setSettingsSaved] = useState(false);
 
+  const openEditGuardModal = (guard: GuardRecord) => {
+    setEditGuardError(null);
+    setEditingGuard(guard);
+    setEditGuardName(guard.name);
+    setEditGuardEmail(guard.email ?? '');
+    setEditGuardPhone(guard.phone ?? '');
+    setEditGuardLoc(guard.locationId);
+    setEditGuardPost(guard.postName);
+    setEditGuardShift(guard.shiftType);
+    setEditGuardStatus(guard.status);
+  };
+
+  const openEditSupervisorModal = (sup: SupervisorRecord) => {
+    setEditSupError(null);
+    setEditingSupervisor(sup);
+    setEditSupName(sup.name);
+    setEditSupEmail(sup.email ?? '');
+    setEditSupPhone(sup.phone ?? '');
+    setEditSupStatus(sup.status);
+  };
+
+  const copyActivationLink = async (name: string, activationPath?: string) => {
+    if (!activationPath) return;
+    const fullUrl = `${window.location.origin}${activationPath}`;
+    try {
+      await navigator.clipboard.writeText(fullUrl);
+      showToast({
+        title: `Invite link copied for ${name}`,
+        description: 'Share this private invite link so they can create their own password.',
+        tone: 'success',
+      });
+    } catch {
+      showToast({
+        title: `Invite link: ${activationPath}`,
+        description: fullUrl,
+        tone: 'info',
+      });
+    }
+  };
+
   const cardCls =
     'rounded-xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] p-5';
   const inputCls =
@@ -224,6 +326,389 @@ export function CompanySubpages({
       return true;
     });
   }, [guards, search, statusFilter]);
+
+  const guardManageModals = (
+    <>
+      <Modal
+        open={editingGuard !== null}
+        onClose={() => {
+          setEditGuardError(null);
+          setEditingGuard(null);
+        }}
+        title={editingGuard ? `Edit Guard — ${editingGuard.name}` : 'Edit Guard'}
+        subtitle={editingGuard?.employeeId}
+      >
+        {editingGuard && (
+          <form
+            className="space-y-3.5"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setEditGuardError(null);
+              if (!isValidSmsPhoneNumber(editGuardPhone)) {
+                setEditGuardError(
+                  'Please enter a valid phone number (e.g., 024 555 0190 or +233 24 555 0190).',
+                );
+                return;
+              }
+              setEditGuardSubmitting(true);
+              try {
+                await onUpdateGuard(editingGuard.id, {
+                  name: editGuardName.trim(),
+                  email: editGuardEmail.trim() || undefined,
+                  phone: editGuardPhone,
+                  locationId: editGuardLoc,
+                  postName: editGuardPost.trim(),
+                  shiftType: editGuardShift,
+                  status: editGuardStatus,
+                });
+                setSelectedGuard(null);
+                setEditingGuard(null);
+              } catch (err) {
+                setEditGuardError(err instanceof Error ? err.message : 'Unable to update guard.');
+              } finally {
+                setEditGuardSubmitting(false);
+              }
+            }}
+          >
+            {editGuardError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-600 dark:text-red-300"
+              >
+                {editGuardError}
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold mb-1">Full Name *</label>
+              <input
+                required
+                value={editGuardName}
+                onChange={(e) => setEditGuardName(e.target.value)}
+                className={`${inputCls} w-full`}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Contact Phone (SMS) *</label>
+                <input
+                  type="tel"
+                  required
+                  value={editGuardPhone}
+                  onChange={(e) => setEditGuardPhone(e.target.value)}
+                  className={`${inputCls} w-full`}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Work Email</label>
+                <input
+                  type="email"
+                  value={editGuardEmail}
+                  onChange={(e) => setEditGuardEmail(e.target.value)}
+                  placeholder="guard@company.com"
+                  className={`${inputCls} w-full`}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Assigned Location</label>
+                <select
+                  value={editGuardLoc}
+                  onChange={(e) => setEditGuardLoc(e.target.value)}
+                  className={`${inputCls} w-full`}
+                >
+                  {locations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Duty Status</label>
+                <select
+                  value={editGuardStatus}
+                  onChange={(e) => setEditGuardStatus(e.target.value as GuardRecord['status'])}
+                  className={`${inputCls} w-full`}
+                >
+                  <option value="Pending">Pending Setup</option>
+                  <option value="Off Duty">Off Duty</option>
+                  <option value="On Duty">On Duty</option>
+                  <option value="On Break">On Break</option>
+                  <option value="Late">Late</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Post Assignment *</label>
+                <input
+                  required
+                  value={editGuardPost}
+                  onChange={(e) => setEditGuardPost(e.target.value)}
+                  className={`${inputCls} w-full`}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Shift</label>
+                <select
+                  value={editGuardShift}
+                  onChange={(e) =>
+                    setEditGuardShift(e.target.value as 'Day' | 'Evening' | 'Night')
+                  }
+                  className={`${inputCls} w-full`}
+                >
+                  <option value="Day">Day Shift</option>
+                  <option value="Evening">Evening Shift</option>
+                  <option value="Night">Night Shift</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditGuardError(null);
+                  setEditingGuard(null);
+                }}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#24395D] text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={editGuardSubmitting}
+                className="px-4 py-2 rounded-lg bg-[#10A878] hover:bg-[#0D9468] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                {editGuardSubmitting ? 'Saving Changes...' : 'Save Guard Changes'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      <Modal
+        open={deletingGuard !== null}
+        onClose={() => setDeletingGuard(null)}
+        title="Delete Security Guard"
+        subtitle={deletingGuard ? `${deletingGuard.name} · ${deletingGuard.employeeId}` : undefined}
+      >
+        {deletingGuard && (
+          <div className="space-y-4 text-xs">
+            <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3.5 text-red-700 dark:text-red-200 space-y-1">
+              <p className="font-bold">Permanent Removal Confirmation</p>
+              <p>
+                Deleting <strong>{deletingGuard.name}</strong> ({deletingGuard.employeeId}) removes
+                their guard profile, portal credentials, and schedule slots, and immediately signs
+                them out in real time if currently active.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeletingGuard(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#24395D] font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleteGuardSubmitting}
+                onClick={async () => {
+                  setDeleteGuardSubmitting(true);
+                  try {
+                    await onDeleteGuard(deletingGuard);
+                    if (selectedGuard?.id === deletingGuard.id) {
+                      setSelectedGuard(null);
+                    }
+                    setDeletingGuard(null);
+                  } finally {
+                    setDeleteGuardSubmitting(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-semibold cursor-pointer"
+              >
+                {deleteGuardSubmitting ? 'Deleting...' : 'Delete Guard'}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </>
+  );
+
+  const supervisorManageModals = (
+    <>
+      <Modal
+        open={editingSupervisor !== null}
+        onClose={() => {
+          setEditSupError(null);
+          setEditingSupervisor(null);
+        }}
+        title={editingSupervisor ? `Edit Supervisor — ${editingSupervisor.name}` : 'Edit Supervisor'}
+        subtitle={editingSupervisor?.employeeId}
+      >
+        {editingSupervisor && (
+          <form
+            className="space-y-3.5"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setEditSupError(null);
+              if (!isValidSmsPhoneNumber(editSupPhone)) {
+                setEditSupError(
+                  'Please enter a valid phone number (e.g., 024 555 0190 or +233 24 555 0190).',
+                );
+                return;
+              }
+              setEditSupSubmitting(true);
+              try {
+                await onUpdateSupervisor(editingSupervisor.id, {
+                  name: editSupName.trim(),
+                  email: editSupEmail.trim(),
+                  phone: editSupPhone,
+                  status: editSupStatus,
+                });
+                setEditingSupervisor(null);
+              } catch (err) {
+                setEditSupError(err instanceof Error ? err.message : 'Unable to update supervisor.');
+              } finally {
+                setEditSupSubmitting(false);
+              }
+            }}
+          >
+            {editSupError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-600 dark:text-red-300"
+              >
+                {editSupError}
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold mb-1">Full Name *</label>
+              <input
+                required
+                value={editSupName}
+                onChange={(e) => setEditSupName(e.target.value)}
+                className={`${inputCls} w-full`}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Work Email *</label>
+                <input
+                  type="email"
+                  required
+                  value={editSupEmail}
+                  onChange={(e) => setEditSupEmail(e.target.value)}
+                  placeholder="supervisor@company.com"
+                  className={`${inputCls} w-full`}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Phone Number (SMS) *</label>
+                <input
+                  type="tel"
+                  required
+                  value={editSupPhone}
+                  onChange={(e) => setEditSupPhone(e.target.value)}
+                  className={`${inputCls} w-full`}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold mb-1">Status</label>
+              <select
+                value={editSupStatus}
+                onChange={(e) => setEditSupStatus(e.target.value as SupervisorRecord['status'])}
+                className={`${inputCls} w-full`}
+              >
+                <option value="Active">Active</option>
+                <option value="On Leave">On Leave</option>
+              </select>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditSupError(null);
+                  setEditingSupervisor(null);
+                }}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#24395D] text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={editSupSubmitting}
+                className="px-4 py-2 rounded-lg bg-[#10A878] hover:bg-[#0D9468] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                {editSupSubmitting ? 'Saving Changes...' : 'Save Supervisor Changes'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      <Modal
+        open={deletingSupervisor !== null}
+        onClose={() => setDeletingSupervisor(null)}
+        title="Delete Regional Supervisor"
+        subtitle={
+          deletingSupervisor
+            ? `${deletingSupervisor.name} · ${deletingSupervisor.employeeId}`
+            : undefined
+        }
+      >
+        {deletingSupervisor && (
+          <div className="space-y-4 text-xs">
+            <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3.5 text-red-700 dark:text-red-200 space-y-1">
+              <p className="font-bold">Permanent Removal Confirmation</p>
+              <p>
+                Deleting <strong>{deletingSupervisor.name}</strong> ({deletingSupervisor.employeeId})
+                removes their supervisor account and portal credentials, unassigns their supervised
+                stations and guards, and immediately signs them out in real time if active.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeletingSupervisor(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#24395D] font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleteSupSubmitting}
+                onClick={async () => {
+                  setDeleteSupSubmitting(true);
+                  try {
+                    await onDeleteSupervisor(deletingSupervisor);
+                    setDeletingSupervisor(null);
+                  } finally {
+                    setDeleteSupSubmitting(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-semibold cursor-pointer"
+              >
+                {deleteSupSubmitting ? 'Deleting...' : 'Delete Supervisor'}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </>
+  );
 
   if (activeRoute === 'clients') {
     const filteredClients = clients.filter((c) => {
@@ -707,6 +1192,7 @@ export function CompanySubpages({
               className={inputCls}
             >
               <option value="all">All Statuses</option>
+              <option value="Pending">Pending Setup</option>
               <option value="On Duty">On Duty</option>
               <option value="Off Duty">Off Duty</option>
               <option value="On Break">On Break</option>
@@ -744,7 +1230,7 @@ export function CompanySubpages({
                     <th className="py-3 px-3">Status</th>
                     <th className="py-3 px-3">Assigned Post</th>
                     <th className="py-3 px-3">Shift</th>
-                    <th className="py-3 pl-3 text-right">Action</th>
+                    <th className="py-3 pl-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-[#1A2A46] text-xs">
@@ -764,6 +1250,7 @@ export function CompanySubpages({
                             </p>
                             <p className="text-[11px] text-slate-500 dark:text-slate-400">
                               Sup: {guard.supervisorName}
+                              {guard.email ? ` · ${guard.email}` : ''}
                             </p>
                           </div>
                         </div>
@@ -775,7 +1262,26 @@ export function CompanySubpages({
                         )}
                       </td>
                       <td className="py-3 px-3">
-                        <StatusBadge label={guard.status} compact />
+                        <div className="flex flex-col items-start gap-1">
+                          <StatusBadge label={guard.status} compact />
+                          {guard.passwordSetupRequired && (
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+                                Awaiting Password
+                              </span>
+                              {guard.activationPath && (
+                                <button
+                                  type="button"
+                                  onClick={() => void copyActivationLink(guard.name, guard.activationPath)}
+                                  className="inline-flex items-center gap-1 text-[10px] font-bold text-[#10A878] hover:underline cursor-pointer"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy Invite Link</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-3">
                         <p className="font-semibold text-slate-800 dark:text-slate-200">
@@ -787,13 +1293,33 @@ export function CompanySubpages({
                         {guard.shiftType} · {guard.shiftWindow}
                       </td>
                       <td className="py-3 pl-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedGuard(guard)}
-                          className="text-xs font-semibold text-[#10A878] hover:underline"
-                        >
-                          View Profile
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openEditGuardModal(guard)}
+                            aria-label={`Edit ${guard.name}`}
+                            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#24395D] text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-[#10A878] hover:text-[#10A878] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeletingGuard(guard)}
+                            aria-label={`Delete ${guard.name}`}
+                            className="px-2.5 py-1.5 rounded-lg border border-red-500/25 text-[11px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-500/10 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedGuard(guard)}
+                            className="text-xs font-semibold text-[#10A878] hover:underline cursor-pointer"
+                          >
+                            Profile
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -941,7 +1467,7 @@ export function CompanySubpages({
               <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
                 <MessageSquare className="w-3.5 h-3.5 text-[#10A878] shrink-0" />
                 <span>
-                  Real-time SMS with post assignment and portal sign-in credentials will be sent immediately.
+                  Real-time SMS with a private invite link will be sent so the guard creates their own password.
                 </span>
               </div>
               <div className="flex justify-end gap-2 pt-2">
@@ -1014,10 +1540,57 @@ export function CompanySubpages({
                     {selectedGuard.attendanceScore}%
                   </span>
                 </div>
+                {selectedGuard.email && (
+                  <div>
+                    <span className="text-slate-400 block">Work Email</span>
+                    <span className="font-semibold break-all">{selectedGuard.email}</span>
+                  </div>
+                )}
+                {selectedGuard.phone && (
+                  <div>
+                    <span className="text-slate-400 block">Phone Number</span>
+                    <span className="font-semibold">{selectedGuard.phone}</span>
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                {selectedGuard.passwordSetupRequired && selectedGuard.activationPath ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyActivationLink(selectedGuard.name, selectedGuard.activationPath)
+                    }
+                    className="px-3 py-2 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy Invite Link</span>
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openEditGuardModal(selectedGuard)}
+                    className="px-3 py-2 rounded-lg border border-slate-200 dark:border-[#24395D] font-semibold inline-flex items-center gap-1.5 hover:border-[#10A878] hover:text-[#10A878]"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Edit Guard</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeletingGuard(selectedGuard)}
+                    className="px-3 py-2 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 font-semibold inline-flex items-center gap-1.5 hover:bg-red-500/10"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
         </Modal>
+        {guardManageModals}
       </div>
     );
   }
@@ -1080,7 +1653,27 @@ export function CompanySubpages({
                       )}
                     </div>
                   </div>
-                  <StatusBadge label={sup.status} compact />
+                  <div className="flex flex-col items-end gap-1">
+                    <StatusBadge label={sup.status} compact />
+                    {sup.passwordSetupRequired && (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-300 inline-flex items-center gap-1">
+                          <KeyRound className="w-3 h-3" />
+                          Pending Password Setup
+                        </span>
+                        {sup.activationPath && (
+                          <button
+                            type="button"
+                            onClick={() => void copyActivationLink(sup.name, sup.activationPath)}
+                            className="inline-flex items-center gap-1 text-[10px] font-bold text-[#10A878] hover:underline cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3" />
+                            <span>Copy Invite Link</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
                 <div className="mt-4 pt-3 border-t border-slate-100 dark:border-[#1D2D4A] grid grid-cols-3 gap-2 text-xs">
                   <div>
@@ -1095,6 +1688,26 @@ export function CompanySubpages({
                     <span className="text-slate-400 block">Locations</span>
                     <span className="font-bold tabular-nums">{sup.assignedLocations.length}</span>
                   </div>
+                </div>
+                <div className="mt-3 pt-3 border-t border-slate-100 dark:border-[#1D2D4A] flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openEditSupervisorModal(sup)}
+                    aria-label={`Edit ${sup.name}`}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#24395D] text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-[#10A878] hover:text-[#10A878] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Edit</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeletingSupervisor(sup)}
+                    aria-label={`Delete ${sup.name}`}
+                    className="px-2.5 py-1.5 rounded-lg border border-red-500/25 text-[11px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-500/10 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Delete</span>
+                  </button>
                 </div>
               </div>
             ))}
@@ -1180,7 +1793,7 @@ export function CompanySubpages({
             <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
               <MessageSquare className="w-3.5 h-3.5 text-[#10A878] shrink-0" />
               <span>
-                Real-time SMS with Employee ID and portal sign-in credentials will be dispatched immediately.
+                Real-time SMS with a private invite link will be dispatched so the supervisor creates their own password.
               </span>
             </div>
             <div className="flex justify-end gap-2 pt-2">
@@ -1204,6 +1817,7 @@ export function CompanySubpages({
             </div>
           </form>
         </Modal>
+        {supervisorManageModals}
       </div>
     );
   }
@@ -2180,16 +2794,39 @@ export function CompanySubpages({
   }
 
   // Settings View
+  const filteredSettingsGuards = guards.filter((g) => {
+    if (!settingsGuardSearch.trim()) return true;
+    const q = settingsGuardSearch.toLowerCase();
+    return (
+      g.name.toLowerCase().includes(q) ||
+      g.employeeId.toLowerCase().includes(q) ||
+      g.locationName.toLowerCase().includes(q) ||
+      (g.email ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  const filteredSettingsSupervisors = supervisors.filter((s) => {
+    if (!settingsSupervisorSearch.trim()) return true;
+    const q = settingsSupervisorSearch.toLowerCase();
+    return (
+      s.name.toLowerCase().includes(q) ||
+      s.employeeId.toLowerCase().includes(q) ||
+      (s.email ?? '').toLowerCase().includes(q) ||
+      (s.phone ?? '').toLowerCase().includes(q)
+    );
+  });
+
   return (
-    <div className="space-y-5 max-w-2xl">
+    <div className="space-y-6 max-w-4xl">
       <div>
         <h2 className="text-lg font-bold text-slate-900 dark:text-white">
           Company Settings
         </h2>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Configure {companyName} operational policies and alert thresholds
+          Configure {companyName} operational policies, alert thresholds, and workforce management
         </p>
       </div>
+
       <div className={cardCls}>
         <form
           className="space-y-4 text-xs"
@@ -2203,7 +2840,7 @@ export function CompanySubpages({
             <label className="block font-semibold mb-1">Registered Company Name</label>
             <input
               defaultValue={companyName}
-              className={`${inputCls} w-full`}
+              className={`${inputCls} w-full max-w-md`}
             />
           </div>
           <div>
@@ -2245,6 +2882,225 @@ export function CompanySubpages({
           </div>
         </form>
       </div>
+
+      {/* Guard Roster Settings: Edit & Delete Guards */}
+      <div className={cardCls}>
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Guard Management Settings ({guards.length})
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Edit guard details, reassign stations, copy invite links, or delete guards in real time
+            </p>
+          </div>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              value={settingsGuardSearch}
+              onChange={(e) => setSettingsGuardSearch(e.target.value)}
+              placeholder="Filter guards..."
+              className={`${inputCls} pl-8 w-52`}
+            />
+          </div>
+        </div>
+
+        {filteredSettingsGuards.length === 0 ? (
+          <EmptyState
+            title={guards.length === 0 ? 'No guards registered yet' : 'No matching guards'}
+            description={
+              guards.length === 0
+                ? 'Deploy a guard from the Security Guards page to edit or manage them here.'
+                : 'Try adjusting your guard filter.'
+            }
+            icon={Users}
+          />
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-[#1D2D4A]">
+            {filteredSettingsGuards.map((guard) => (
+              <div
+                key={guard.id}
+                className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <UserAvatar
+                    name={guard.name}
+                    src={guard.avatar}
+                    sizeClass="w-9 h-9"
+                    borderClass="border border-slate-200 dark:border-[#24395D]"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {guard.name}
+                      </span>
+                      <span className="font-mono-tabular text-[11px] text-slate-500">
+                        {guard.employeeId}
+                      </span>
+                      <StatusBadge label={guard.status} compact />
+                      {guard.passwordSetupRequired && (
+                        <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+                          Awaiting Self-Password
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {guard.locationName} · {guard.postName} ({guard.shiftType})
+                      {guard.phone ? ` · ${guard.phone}` : ''}
+                      {guard.email ? ` · ${guard.email}` : ''}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {guard.passwordSetupRequired && guard.activationPath && (
+                    <button
+                      type="button"
+                      onClick={() => void copyActivationLink(guard.name, guard.activationPath)}
+                      className="px-2.5 py-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy Invite Link</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openEditGuardModal(guard)}
+                    aria-label={`Settings Edit ${guard.name}`}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#24395D] font-semibold text-slate-700 dark:text-slate-200 hover:border-[#10A878] hover:text-[#10A878] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Edit Guard</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeletingGuard(guard)}
+                    aria-label={`Settings Delete ${guard.name}`}
+                    className="px-3 py-1.5 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 font-semibold hover:bg-red-500/10 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete Guard</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Supervisor Roster Settings: Edit & Delete Supervisors */}
+      <div className={cardCls}>
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Supervisor Management Settings ({supervisors.length})
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Edit supervisor details, copy private invite links, or delete supervisors in real time
+            </p>
+          </div>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              value={settingsSupervisorSearch}
+              onChange={(e) => setSettingsSupervisorSearch(e.target.value)}
+              placeholder="Filter supervisors..."
+              className={`${inputCls} pl-8 w-52`}
+            />
+          </div>
+        </div>
+
+        {filteredSettingsSupervisors.length === 0 ? (
+          <EmptyState
+            title={
+              supervisors.length === 0
+                ? 'No supervisors registered yet'
+                : 'No matching supervisors'
+            }
+            description={
+              supervisors.length === 0
+                ? 'Add a regional supervisor from the Supervisors page to edit or manage them here.'
+                : 'Try adjusting your supervisor filter.'
+            }
+            icon={UserCheck}
+          />
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-[#1D2D4A]">
+            {filteredSettingsSupervisors.map((sup) => (
+              <div
+                key={sup.id}
+                className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <UserAvatar
+                    name={sup.name}
+                    src={sup.avatar}
+                    sizeClass="w-9 h-9"
+                    borderClass="border border-[#10A878]/40"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {sup.name}
+                      </span>
+                      <span className="font-mono-tabular text-[11px] text-slate-500">
+                        {sup.employeeId}
+                      </span>
+                      <StatusBadge label={sup.status} compact />
+                      {sup.passwordSetupRequired && (
+                        <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+                          Awaiting Self-Password
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {sup.email}
+                      {sup.phone ? ` · ${sup.phone}` : ''}
+                      {` · ${sup.assignedLocations.length} site${sup.assignedLocations.length === 1 ? '' : 's'} · ${sup.assignedGuardsCount} guard${sup.assignedGuardsCount === 1 ? '' : 's'}`}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {sup.passwordSetupRequired && sup.activationPath && (
+                    <button
+                      type="button"
+                      onClick={() => void copyActivationLink(sup.name, sup.activationPath)}
+                      className="px-2.5 py-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy Invite Link</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openEditSupervisorModal(sup)}
+                    aria-label={`Settings Edit ${sup.name}`}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#24395D] font-semibold text-slate-700 dark:text-slate-200 hover:border-[#10A878] hover:text-[#10A878] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Edit Supervisor</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeletingSupervisor(sup)}
+                    aria-label={`Settings Delete ${sup.name}`}
+                    className="px-3 py-1.5 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 font-semibold hover:bg-red-500/10 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete Supervisor</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {guardManageModals}
+      {supervisorManageModals}
     </div>
   );
 }

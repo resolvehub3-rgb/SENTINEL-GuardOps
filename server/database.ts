@@ -30,6 +30,7 @@ import type {
 
 export interface UserCredentialRecord extends AuthUser {
   passwordHash: string;
+  activationToken?: string;
 }
 
 export interface GuardOpsDatabase {
@@ -312,12 +313,28 @@ class DatabaseStore {
   }
 
   public sanitizeUser(user: UserCredentialRecord): AuthUser {
-    const { passwordHash: _ignored, ...safe } = user;
+    const { passwordHash: _ignoredHash, activationToken: _ignoredToken, ...safe } = user;
     return safe;
   }
 
   public findUserByEmail(email: string): UserCredentialRecord | undefined {
     return this.data.users.find((u) => u.email.toLowerCase() === email.trim().toLowerCase());
+  }
+
+  public findUserByIdentifier(identifier: string): UserCredentialRecord | undefined {
+    const normalized = identifier.trim().toLowerCase();
+    if (!normalized) return undefined;
+    return this.data.users.find(
+      (u) =>
+        u.email.toLowerCase() === normalized ||
+        (u.employeeId && u.employeeId.toLowerCase() === normalized),
+    );
+  }
+
+  public findUserByActivationToken(token: string): UserCredentialRecord | undefined {
+    const trimmed = token.trim();
+    if (!trimmed) return undefined;
+    return this.data.users.find((u) => u.activationToken === trimmed);
   }
 
   public findUserById(id: string): UserCredentialRecord | undefined {

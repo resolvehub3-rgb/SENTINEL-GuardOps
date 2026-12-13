@@ -6,6 +6,7 @@ import { ToastProvider } from './context/ToastContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { RealtimeProvider } from './context/RealtimeContext';
 import { LoginPage } from './pages/LoginPage';
+import { ActivateAccountPage } from './pages/ActivateAccountPage';
 import { CompanyPortal } from './pages/company/CompanyPortal';
 import { SupervisorPortal } from './pages/supervisor/SupervisorPortal';
 import { GuardMobilePortal } from './pages/guard/GuardMobilePortal';
@@ -44,6 +45,7 @@ function RoleRouter() {
         <Route path="/contact" element={<ContactPage />} />
         <Route path="/register" element={<RegisterPage />} />
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/activate" element={<ActivateAccountPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     );
@@ -75,6 +77,7 @@ function RoleRouter() {
         <Route path="/contact" element={<ContactPage />} />
         <Route path="/register" element={<Navigate to={homePath} replace />} />
         <Route path="/login" element={<Navigate to={homePath} replace />} />
+        <Route path="/activate" element={<Navigate to={homePath} replace />} />
         {user.role === 'company' && <Route path="/company/*" element={<CompanyPortal />} />}
         {user.role === 'supervisor' && (
           <Route path="/supervisor/*" element={<SupervisorPortal />} />

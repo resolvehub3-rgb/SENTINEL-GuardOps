@@ -1,11 +1,17 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { authApi, getStoredToken, setStoredToken } from '../services/api';
+import {
+  authApi,
+  getStoredToken,
+  setStoredToken,
+  type SetupPasswordPayload,
+} from '../services/api';
 import type { AuthUser } from '../types/guardops';
 
 interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
   loginWithCredentials: (email: string, password: string) => Promise<AuthUser>;
+  setupPassword: (payload: SetupPasswordPayload) => Promise<AuthUser>;
   registerCompany: (payload: {
     companyName: string;
     contactName: string;
@@ -54,6 +60,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return res.user;
   }, []);
 
+  const setupPassword = useCallback(async (payload: SetupPasswordPayload) => {
+    const res = await authApi.setupPassword(payload);
+    setStoredToken(res.token);
+    setUser(res.user);
+    return res.user;
+  }, []);
+
   const registerCompany = useCallback(
     async (payload: {
       companyName: string;
@@ -87,6 +100,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         loading,
         loginWithCredentials,
+        setupPassword,
         registerCompany,
         logout,
       }}

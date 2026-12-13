@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_OPERATIONS_ZOOM,
+  GHANA_DEFAULT_CENTER,
+  MAX_FIT_ZOOM,
+  MIN_OPERATIONAL_ZOOM,
+  clampOperationalZoom,
   computeAdminMetrics,
   computeBillingTotals,
   computeCompanyMetrics,
@@ -9,7 +14,10 @@ import {
   formatShiftDuration,
   isSosAlertOpen,
   isValidSmsPhoneNumber,
+  isWithinGhanaBounds,
   normalizePhoneForSms,
+  resolveInitialMapViewport,
+  resolveShiftWindow,
   sanitizeSosNote,
   shouldDisplayMaintenanceModal,
   shouldSoundSosSiren,
@@ -18,12 +26,16 @@ import {
   validateClientOnboardingInput,
   validateCompanyRegistrationInput,
   validateContactFormInput,
+  validateGuardUpdateInput,
   validateIncidentInput,
   validateMaintenanceConfigInput,
   validateOccurrenceInput,
+  validatePasswordChangeInput,
   validateReportReviewAction,
+  validateSelfPasswordSetupInput,
   validateShiftCloseInput,
   validateStationAssignmentInput,
+  validateSupervisorUpdateInput,
 } from './operations.ts';
 import type {
   BillingInvoiceRecord,
@@ -627,8 +639,148 @@ test('SOS alert helpers prioritize active panic alerts, control siren trigger, a
   assert.equal(sanitizeSosNote('x'.repeat(400))?.length, 280);
 });
 
+test('validateGuardUpdateInput, password setup validators, and shift window resolver enforce business rules', () => {
+  assert.equal(resolveShiftWindow('Day'), '06:00 AM - 02:00 PM');
+  assert.equal(resolveShiftWindow('Evening'), '02:00 PM - 10:00 PM');
+  assert.equal(resolveShiftWindow('Night'), '10:00 PM - 06:00 AM');
 
+  assert.equal(
+    validateGuardUpdateInput({
+      name: 'Kofi Mensah',
+      email: 'kofi@company.gh',
+      phone: '0245550190',
+      postName: 'North Gate',
+      shiftType: 'Night',
+      status: 'On Duty',
+    }).valid,
+    true,
+  );
+  assert.equal(
+    validateGuardUpdateInput({
+      name: 'K',
+      phone: '0245550190',
+      postName: 'Gate',
+      shiftType: 'Day',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateGuardUpdateInput({
+      name: 'Kofi Mensah',
+      email: 'bad-email',
+      phone: '0245550190',
+      postName: 'Gate',
+      shiftType: 'Day',
+    }).valid,
+    false,
+  );
 
+  assert.equal(
+    validateSupervisorUpdateInput({
+      name: 'Kojo Mensah',
+      email: 'kojo@company.gh',
+      phone: '+233241112233',
+      status: 'Active',
+    }).valid,
+    true,
+  );
+  assert.equal(
+    validateSupervisorUpdateInput({
+      name: 'Kojo Mensah',
+      email: 'bad-email',
+      phone: '+233241112233',
+      status: 'Active',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateSupervisorUpdateInput({
+      name: 'Kojo Mensah',
+      email: 'kojo@company.gh',
+      phone: '123',
+      status: 'On Leave',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateSupervisorUpdateInput({
+      name: 'Kojo Mensah',
+      email: 'kojo@company.gh',
+      phone: '+233241112233',
+      status: 'InvalidStatus',
+    }).valid,
+    false,
+  );
 
+  assert.equal(
+    validateSelfPasswordSetupInput({
+      token: '',
+      password: 'StrongPassword1',
+      confirmPassword: 'StrongPassword1',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateSelfPasswordSetupInput({
+      token: 'invite-token-123456',
+      password: 'StrongPassword1',
+      confirmPassword: 'StrongPassword1',
+    }).valid,
+    true,
+  );
+  assert.equal(
+    validateSelfPasswordSetupInput({
+      token: 'invite-token-123456',
+      password: 'short',
+      confirmPassword: 'short',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateSelfPasswordSetupInput({
+      token: 'invite-token-123456',
+      password: 'StrongPassword1',
+      confirmPassword: 'MismatchPassword',
+    }).valid,
+    false,
+  );
 
+  assert.equal(
+    validatePasswordChangeInput({
+      currentPassword: 'OldPassword1',
+      newPassword: 'OldPassword1',
+      confirmPassword: 'OldPassword1',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validatePasswordChangeInput({
+      currentPassword: 'OldPassword1',
+      newPassword: 'NewPassword2',
+      confirmPassword: 'NewPassword2',
+    }).valid,
+    true,
+  );
+});
+
+test('Live Guard Locations map defaults to zoomed-in Ghana view and prevents zooming out past operational floor', () => {
+  const emptyViewport = resolveInitialMapViewport([]);
+  assert.deepEqual(emptyViewport.center, GHANA_DEFAULT_CENTER);
+  assert.equal(emptyViewport.zoom, DEFAULT_OPERATIONS_ZOOM);
+  assert.equal(emptyViewport.zoom >= 14, true);
+  assert.equal(isWithinGhanaBounds(emptyViewport.center), true);
+
+  const markerViewport = resolveInitialMapViewport([
+    { lat: 51.5072, lng: -0.1276 }, // outside Ghana (ignored)
+    { lat: 6.6885, lng: -1.6244 }, // Kumasi, Ghana
+  ]);
+  assert.deepEqual(markerViewport.center, { lat: 6.6885, lng: -1.6244 });
+  assert.equal(markerViewport.zoom, DEFAULT_OPERATIONS_ZOOM);
+
+  assert.equal(clampOperationalZoom(6), MIN_OPERATIONAL_ZOOM);
+  assert.equal(clampOperationalZoom(7), MIN_OPERATIONAL_ZOOM);
+  assert.equal(clampOperationalZoom(14), 14);
+  assert.equal(clampOperationalZoom(21, MAX_FIT_ZOOM), MAX_FIT_ZOOM);
+  assert.equal(clampOperationalZoom(undefined), DEFAULT_OPERATIONS_ZOOM);
+});
 
