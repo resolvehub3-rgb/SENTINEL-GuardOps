@@ -30,6 +30,19 @@ const TONE_MAP: Record<NonNullable<StatusBadgeProps['tone']>, string> = {
 export function inferStatusTone(status: string): NonNullable<StatusBadgeProps['tone']> {
   const s = status.toLowerCase();
   if (
+    s.includes('unpaid') ||
+    s.includes('failed') ||
+    s.includes('critical') ||
+    s.includes('suspended') ||
+    s.includes('expired') ||
+    s.includes('overdue') ||
+    s.includes('absent') ||
+    s.includes('high') ||
+    s.includes('unavailable')
+  ) {
+    return 'red';
+  }
+  if (
     s.includes('on duty') ||
     s.includes('active') ||
     s.includes('operational') ||
@@ -41,17 +54,6 @@ export function inferStatusTone(status: string): NonNullable<StatusBadgeProps['t
     s.includes('on time')
   ) {
     return 'emerald';
-  }
-  if (
-    s.includes('critical') ||
-    s.includes('suspended') ||
-    s.includes('expired') ||
-    s.includes('overdue') ||
-    s.includes('absent') ||
-    s.includes('high') ||
-    s.includes('unavailable')
-  ) {
-    return 'red';
   }
   if (
     s.includes('pending') ||

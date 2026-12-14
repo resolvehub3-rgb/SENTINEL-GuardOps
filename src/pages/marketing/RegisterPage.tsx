@@ -33,6 +33,7 @@ export function RegisterPage() {
     const validation = validateCompanyRegistrationInput({
       companyName,
       contactName,
+      phone,
       email,
       password,
     });
@@ -48,14 +49,15 @@ export function RegisterPage() {
         contactName: contactName.trim(),
         email: email.trim(),
         password,
-        phone: phone.trim() || undefined,
+        phone: phone.trim(),
       });
       showToast({
-        title: 'Company Registered',
-        description: 'Your Sentinel GuardOps company workspace is ready.',
+        title: 'Company Registered — Payment Next',
+        description:
+          'Complete your GH₵150 Moolre subscription payment so Super-Admin can verify and activate your dashboard.',
         tone: 'success',
       });
-      navigate('/company', { replace: true });
+      navigate('/company/subscription', { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to register company.');
     } finally {
@@ -102,7 +104,7 @@ export function RegisterPage() {
                 </li>
                 <li className="flex items-start gap-2">
                   <CheckCircle2 className="w-4 h-4 text-[#10A878] shrink-0 mt-0.5" />
-                  <span>Immediate access to your company workspace upon signup</span>
+                  <span>Pay GH₵150/mo via Moolre, then receive Super-Admin SMS activation link</span>
                 </li>
               </ul>
             </div>
@@ -176,16 +178,17 @@ export function RegisterPage() {
                     htmlFor="reg-phone"
                     className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
                   >
-                    Phone Number (Optional)
+                    Phone Number (SMS Verification &amp; Reminders) *
                   </label>
                   <div className="relative">
                     <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       id="reg-phone"
                       type="tel"
+                      required
                       value={phone}
                       onChange={(e) => setPhone(e.target.value)}
-                      placeholder="+233 ..."
+                      placeholder="+233 24 555 0190"
                       className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-slate-200 dark:border-[#24395D] bg-slate-50 dark:bg-[#0D182D] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-[#10A878]"
                     />
                   </div>
@@ -240,7 +243,7 @@ export function RegisterPage() {
                 disabled={submitting}
                 className="w-full h-12 rounded-xl bg-[#10A878] hover:bg-[#0E9369] disabled:opacity-60 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
-                <span>{submitting ? 'Creating Company Account...' : 'Create Company Account'}</span>
+                <span>{submitting ? 'Creating Account & Opening Payment...' : 'Continue to Moolre Payment'}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>

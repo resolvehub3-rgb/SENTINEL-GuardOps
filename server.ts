@@ -7,19 +7,25 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import { dbStore, hashPassword } from './server/database.ts';
 import {
+  MONTHLY_SUBSCRIPTION_FEE_GHS,
   computeAdminMetrics,
   computeCompanyMetrics,
+  computeNextMonthlyExpiryIso,
   computeSupervisorMetrics,
+  evaluateCompanyAccessLock,
   filterOnDutyGuardsForLiveMap,
+  isCompanyEligibleForRenewalReminder,
   isValidSmsPhoneNumber,
   normalizePhoneForSms,
   resolveShiftWindow,
   sanitizeSosNote,
   sortSosAlertsByUrgency,
   validateClientOnboardingInput,
+  validateCompanyRegistrationInput,
   validateGuardUpdateInput,
   validateIncidentInput,
   validateMaintenanceConfigInput,
+  validateMoolreCheckoutInput,
   validateOccurrenceInput,
   validatePasswordChangeInput,
   validateReportReviewAction,
@@ -32,10 +38,12 @@ import type {
   AuthUser,
   BillingInvoiceRecord,
   ClientRecord,
+  CompanyAccountRecord,
   GuardRecord,
   IncidentRecord,
   LocationRecord,
   MaintenanceConfig,
+  MoolrePaymentRecord,
   OccurrenceRecord,
   ShiftReportRecord,
   SmsCategory,
@@ -149,6 +157,49 @@ function requireRole(allowed: UserRole[]) {
   };
 }
 
+function getCompanyAccessForUser(user: AuthUser) {
+  if (user.role === 'admin') {
+    return {
+      locked: false,
+      reason: null,
+      title: 'Super Admin',
+      message: 'Platform administration access.',
+      daysRemaining: null,
+      expiresAtIso: null,
+      needsRenewalSoon: false,
+    };
+  }
+  const db = dbStore.read();
+  const comp = db.companies.find((c) => c.id === user.companyId) ?? null;
+  return evaluateCompanyAccessLock(comp);
+}
+
+function requireActiveCompanySubscription(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (!req.authUser) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+  if (req.authUser.role === 'admin') {
+    next();
+    return;
+  }
+  const accessLock = getCompanyAccessForUser(req.authUser);
+  if (accessLock.locked) {
+    res.status(402).json({
+      error: accessLock.message,
+      code: 'SUBSCRIPTION_LOCKED',
+      lockReason: accessLock.reason,
+      accessLock,
+    });
+    return;
+  }
+  next();
+}
+
 function parseCoordinatePair(
   rawLat: unknown,
   rawLng: unknown,
@@ -223,10 +274,21 @@ async function geocodeAddress(
   }
 }
 
+interface RawBodyRequest extends Request {
+  rawBody?: Buffer;
+}
+
 async function startServer(): Promise<void> {
   await dbStore.init();
   const app = express();
-  app.use(express.json({ limit: '4mb' }));
+  app.use(
+    express.json({
+      limit: '4mb',
+      verify: (req, _res, buf) => {
+        (req as RawBodyRequest).rawBody = buf;
+      },
+    }),
+  );
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
@@ -314,6 +376,7 @@ async function startServer(): Promise<void> {
     category: SmsCategory;
     message: string;
     messagePreview?: string;
+    bypassCreditLimit?: boolean;
   }): Promise<SmsTransactionRecord> {
     const normalizedPhone = normalizePhoneForSms(params.to);
     const mode: 'sandbox' | 'live' =
@@ -332,7 +395,12 @@ async function startServer(): Promise<void> {
       errorReason = 'Invalid or missing recipient phone number.';
     } else {
       const comp = dbStore.read().companies.find((c) => c.id === params.companyId);
-      if (comp && comp.smsCreditsLimit > 0 && comp.smsCreditsUsed >= comp.smsCreditsLimit) {
+      if (
+        !params.bypassCreditLimit &&
+        comp &&
+        comp.smsCreditsLimit > 0 &&
+        comp.smsCreditsUsed >= comp.smsCreditsLimit
+      ) {
         errorReason = 'Company monthly SMS credit limit reached.';
       } else if (!apiKey || !senderId) {
         status = 'not_configured';
@@ -412,7 +480,7 @@ async function startServer(): Promise<void> {
       db.smsTransactions.unshift(tx);
       db.smsTransactions = db.smsTransactions.slice(0, 200);
 
-      if (status === 'sent' || status === 'queued') {
+      if ((status === 'sent' || status === 'queued') && !params.bypassCreditLimit) {
         const comp = db.companies.find((c) => c.id === params.companyId);
         if (comp) {
           comp.smsCreditsUsed += 1;
@@ -421,8 +489,8 @@ async function startServer(): Promise<void> {
 
       db.activities.unshift({
         id: `act-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-        companyId: params.companyId,
-        scope: 'company',
+        companyId: params.companyId === 'platform' ? undefined : params.companyId,
+        scope: params.companyId === 'platform' ? 'admin' : 'company',
         type: 'assignment',
         message:
           status === 'sent' || status === 'queued'
@@ -451,6 +519,287 @@ async function startServer(): Promise<void> {
 
     broadcastEvent('sms:dispatched', tx);
     return tx;
+  }
+
+  function getMoolreEnvConfig() {
+    const baseUrl = (process.env.MOOLRE_BASE_URL || 'https://api.moolre.com').replace(/\/$/, '');
+    const apiUser = process.env.MOOLRE_API_USER?.trim() || '';
+    const apiPubKey = process.env.MOOLRE_API_PUBKEY?.trim() || '';
+    const apiKey = process.env.MOOLRE_API_KEY?.trim() || '';
+    const accountNumber = process.env.MOOLRE_ACCOUNT_NUMBER?.trim() || '';
+    const webhookSecret = process.env.MOOLRE_WEBHOOK_SECRET?.trim() || '';
+    const configured = Boolean(apiUser && apiPubKey && apiKey && accountNumber);
+    return {
+      baseUrl,
+      apiUser,
+      apiPubKey,
+      apiKey,
+      accountNumber,
+      webhookSecret,
+      configured,
+    };
+  }
+
+  function resolveSuperAdminNotificationPhone(): string {
+    const dbPhone = dbStore.read().platformSettings?.superAdminPhone?.trim() || '';
+    const envPhone = process.env.SUPER_ADMIN_PHONE?.trim() || '';
+    return dbPhone || envPhone;
+  }
+
+  function verifyMoolreSignature(rawBody: Buffer | undefined, signatureHeader: string | undefined, secret: string): boolean {
+    if (!secret) return true;
+    if (!rawBody || !signatureHeader) return false;
+    const expectedHex = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+    const provided = signatureHeader.trim().replace(/^sha256=/i, '');
+    const a = Buffer.from(expectedHex, 'utf8');
+    const b = Buffer.from(provided, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  async function queryMoolreTransactionStatus(externalRef: string): Promise<{
+    ok: boolean;
+    txstatus: number | null;
+    transactionId?: string;
+    amount?: number;
+    rawMessage?: string;
+  }> {
+    const cfg = getMoolreEnvConfig();
+    if (!cfg.apiUser || !cfg.apiKey || !cfg.accountNumber) {
+      return { ok: false, txstatus: null, rawMessage: 'Moolre API credentials are not configured.' };
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetch(`${cfg.baseUrl}/open/transact/status`, {
+        method: 'POST',
+        headers: {
+          'X-API-USER': cfg.apiUser,
+          'X-API-KEY': cfg.apiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: 1,
+          idtype: 1,
+          id: externalRef,
+          accountnumber: cfg.accountNumber,
+        }),
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = { raw: text };
+      }
+      const dataObj =
+        parsed.data && typeof parsed.data === 'object'
+          ? (parsed.data as Record<string, unknown>)
+          : parsed;
+      const rawTxStatus = dataObj.txstatus;
+      const txstatus = typeof rawTxStatus === 'number' ? rawTxStatus : Number(rawTxStatus);
+      const amountVal = Number(dataObj.amount ?? dataObj.value);
+      return {
+        ok: response.ok,
+        txstatus: Number.isFinite(txstatus) ? txstatus : null,
+        transactionId: dataObj.transactionid ? String(dataObj.transactionid) : undefined,
+        amount: Number.isFinite(amountVal) ? amountVal : undefined,
+        rawMessage: typeof parsed.message === 'string' ? parsed.message : undefined,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        txstatus: null,
+        rawMessage: err instanceof Error ? err.message : 'Unable to reach Moolre status endpoint',
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function settleConfirmedMoolrePayment(params: {
+    externalRef: string;
+    moolreTransactionId?: string;
+    paidAmount?: number;
+  }): Promise<{
+    alreadyProcessed: boolean;
+    payment: MoolrePaymentRecord;
+    company: CompanyAccountRecord;
+    invoice: BillingInvoiceRecord | null;
+    adminSmsDispatch?: SmsTransactionRecord;
+  } | null> {
+    const nowIso = new Date().toISOString();
+    const result = dbStore.mutate((db) => {
+      const payment = db.moolrePayments.find((p) => p.externalRef === params.externalRef);
+      if (!payment) return null;
+      const comp = db.companies.find((c) => c.id === payment.companyId);
+      if (!comp) return null;
+      const inv = db.invoices.find((i) => i.id === payment.invoiceId) ?? null;
+
+      if (payment.status === 'Paid') {
+        return { alreadyProcessed: true, payment, company: comp, invoice: inv };
+      }
+
+      payment.status = 'Paid';
+      payment.paidAt = nowIso;
+      if (params.moolreTransactionId) {
+        payment.moolreTransactionId = params.moolreTransactionId;
+      }
+
+      if (inv) {
+        inv.status = 'Paid';
+        inv.paidAt = nowIso;
+      }
+
+      comp.paymentStatus = 'Paid';
+      comp.latestPaymentRef = payment.externalRef;
+      comp.latestPaymentProvider = 'Moolre';
+      comp.latestPaymentChannel = payment.channel;
+      comp.latestPaymentAmount = params.paidAmount ?? payment.amount;
+      comp.latestPaymentPaidAt = nowIso;
+      comp.monthlyFee = MONTHLY_SUBSCRIPTION_FEE_GHS;
+
+      // CRITICAL: Do NOT auto-approve newly registered companies after payment.
+      // Only extend subscription cycle automatically if the company is ALREADY approved (monthly renewal).
+      if (comp.approvalStatus === 'Approved') {
+        comp.subscriptionStatus = 'Active';
+        comp.subscriptionExpiresAt = computeNextMonthlyExpiryIso(comp.subscriptionExpiresAt);
+        comp.renewalReminderSentForExpiryIso = undefined;
+      }
+
+      db.activities.unshift({
+        id: `act-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        companyId: comp.id,
+        scope: 'admin',
+        type: 'billing',
+        message:
+          comp.approvalStatus === 'Approved'
+            ? `Moolre renewal payment confirmed for ${comp.name} (GH₵${payment.amount} · Ref: ${payment.externalRef})`
+            : `Moolre registration payment received for ${comp.name} (GH₵${payment.amount} · Ref: ${payment.externalRef}) — awaiting Super-Admin verification`,
+        timeAgo: 'Just now',
+        createdAt: nowIso,
+        statusLabel: comp.approvalStatus === 'Approved' ? 'Renewed' : 'Verify & Approve',
+        tone: comp.approvalStatus === 'Approved' ? 'emerald' : 'amber',
+      });
+
+      db.notifications.unshift({
+        id: `not-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        roleTarget: 'admin',
+        title:
+          comp.approvalStatus === 'Approved'
+            ? `Monthly Renewal Paid — ${comp.name}`
+            : `New Payment Needs Verification — ${comp.name}`,
+        message:
+          comp.approvalStatus === 'Approved'
+            ? `${comp.name} renewed GH₵${payment.amount} via Moolre (${payment.externalRef}).`
+            : `${comp.name} paid GH₵${payment.amount} via Moolre (${payment.externalRef}). Review and approve their account to send their dashboard access SMS.`,
+        timeAgo: 'Just now',
+        read: false,
+        tone: comp.approvalStatus === 'Approved' ? 'success' : 'warning',
+      });
+
+      return { alreadyProcessed: false, payment, company: comp, invoice: inv };
+    });
+
+    if (!result) return null;
+
+    let adminSmsDispatch: SmsTransactionRecord | undefined;
+    if (!result.alreadyProcessed) {
+      const adminPhone = resolveSuperAdminNotificationPhone();
+      const smsMsg =
+        result.company.approvalStatus === 'Approved'
+          ? `Sentinel GuardOps: ${result.company.name} completed GH₵${result.payment.amount} monthly Moolre renewal (Ref: ${result.payment.externalRef}).`
+          : `Sentinel GuardOps Payment Alert: ${result.company.name} paid GH₵${result.payment.amount} via Moolre (Ref: ${result.payment.externalRef}). Open Super-Admin to verify and approve this company.`;
+
+      if (adminPhone && isValidSmsPhoneNumber(adminPhone)) {
+        adminSmsDispatch = await dispatchRealTimeSms({
+          companyId: 'platform',
+          recipientName: 'Super Admin',
+          recipientRole: 'admin',
+          to: adminPhone,
+          category: 'super_admin_payment_alert',
+          message: smsMsg,
+          messagePreview: smsMsg,
+          bypassCreditLimit: true,
+        });
+        dbStore.mutate((db) => {
+          const p = db.moolrePayments.find((item) => item.externalRef === result.payment.externalRef);
+          if (p) p.superAdminNotifiedAt = new Date().toISOString();
+        });
+      }
+
+      if (result.invoice) {
+        broadcastEvent('billing:updated', result.invoice);
+      }
+      broadcastEvent('company:updated', result.company);
+    }
+
+    return { ...result, adminSmsDispatch };
+  }
+
+  async function runRenewalReminderSweep(req?: Request): Promise<{
+    checkedCount: number;
+    remindedCompanyIds: string[];
+    dispatches: SmsTransactionRecord[];
+  }> {
+    const db = dbStore.read();
+    const nowMs = Date.now();
+    const eligible = db.companies.filter((c) => isCompanyEligibleForRenewalReminder(c, nowMs));
+    const remindedCompanyIds: string[] = [];
+    const dispatches: SmsTransactionRecord[] = [];
+    const base = req ? resolveAppBaseUrl(req) : (process.env.APP_URL || '').replace(/\/$/, '');
+    const billingUrl = base ? `${base}/company/subscription` : '/company/subscription';
+
+    for (const comp of eligible) {
+      const access = evaluateCompanyAccessLock(comp, nowMs);
+      const daysLeft = access.daysRemaining ?? 10;
+      const expiryLabel = comp.subscriptionExpiresAt
+        ? new Date(comp.subscriptionExpiresAt).toLocaleDateString('en-GB', {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+          })
+        : 'soon';
+      const smsMsg = `Sentinel GuardOps Renewal Reminder: ${comp.name} subscription expires in ${daysLeft} day(s) on ${expiryLabel}. Pay GH₵${MONTHLY_SUBSCRIPTION_FEE_GHS} via Moolre to prevent dashboard lock: ${billingUrl}`;
+
+      const tx = await dispatchRealTimeSms({
+        companyId: comp.id,
+        recipientName: comp.contactPerson,
+        recipientRole: 'company',
+        to: comp.contactPhone || '',
+        category: 'subscription_reminder',
+        message: smsMsg,
+        messagePreview: smsMsg,
+        bypassCreditLimit: true,
+      });
+
+      dispatches.push(tx);
+      remindedCompanyIds.push(comp.id);
+
+      dbStore.mutate((mutDb) => {
+        const target = mutDb.companies.find((c) => c.id === comp.id);
+        if (target && target.subscriptionExpiresAt) {
+          target.renewalReminderSentForExpiryIso = target.subscriptionExpiresAt;
+          target.lastRenewalReminderAt = new Date().toISOString();
+        }
+        mutDb.notifications.unshift({
+          id: `not-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          roleTarget: 'company',
+          title: `Subscription Expires in ${daysLeft} Day(s)`,
+          message: `Renew your GH₵${MONTHLY_SUBSCRIPTION_FEE_GHS} monthly Moolre subscription before ${expiryLabel} to keep all dashboards unlocked.`,
+          timeAgo: 'Just now',
+          read: false,
+          tone: 'warning',
+        });
+      });
+    }
+
+    return {
+      checkedCount: db.companies.length,
+      remindedCompanyIds,
+      dispatches,
+    };
   }
 
   wss.on('connection', (ws) => {
@@ -686,11 +1035,20 @@ async function startServer(): Promise<void> {
       password?: string;
       phone?: string;
     };
-    if (!companyName || companyName.trim().length < 2 || !contactName || !email || !password || password.length < 8) {
-      res.status(400).json({ error: 'Company name, contact name, valid email, and 8+ character password are required' });
+    const validation = validateCompanyRegistrationInput({
+      companyName,
+      contactName,
+      email,
+      phone,
+      password,
+    });
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.error });
       return;
     }
-    const normalizedEmail = email.trim().toLowerCase();
+
+    const normalizedEmail = email!.trim().toLowerCase();
+    const normalizedPhone = normalizePhoneForSms(phone ?? '');
     if (dbStore.findUserByEmail(normalizedEmail)) {
       res.status(409).json({ error: 'An account with this email already exists' });
       return;
@@ -699,37 +1057,41 @@ async function startServer(): Promise<void> {
     const { user: createdUser, company: createdCompany } = dbStore.mutate((db) => {
       const compId = `comp-${Date.now()}`;
       const userId = `usr-comp-${Date.now()}`;
-      const initials = contactName
-        .trim()
-        .split(/\s+/)
-        .slice(0, 2)
-        .map((p) => p[0]?.toUpperCase() ?? '')
-        .join('') || 'CO';
+      const initials =
+        contactName!
+          .trim()
+          .split(/\s+/)
+          .slice(0, 2)
+          .map((p) => p[0]?.toUpperCase() ?? '')
+          .join('') || 'CO';
 
-      const newCompany = {
+      const newCompany: CompanyAccountRecord = {
         id: compId,
-        name: companyName.trim(),
-        contactPerson: contactName.trim(),
+        name: companyName!.trim(),
+        contactPerson: contactName!.trim(),
         contactEmail: normalizedEmail,
+        contactPhone: normalizedPhone,
         registeredAt: new Date().toISOString().slice(0, 10),
         guardsCount: 0,
         locationsCount: 0,
-        approvalStatus: 'Pending' as const,
-        subscriptionStatus: 'Active' as const,
-        planName: 'Enterprise' as const,
-        monthlyFee: 150,
+        approvalStatus: 'Pending',
+        subscriptionStatus: 'Pending Payment',
+        paymentStatus: 'Unpaid',
+        planName: 'Enterprise',
+        monthlyFee: MONTHLY_SUBSCRIPTION_FEE_GHS,
         smsCreditsUsed: 0,
         smsCreditsLimit: 1000,
       };
 
       const newUser = {
         id: userId,
-        name: contactName.trim(),
+        name: contactName!.trim(),
         email: normalizedEmail,
-        passwordHash: hashPassword(password),
+        phone: normalizedPhone,
+        passwordHash: hashPassword(password!),
         role: 'company' as const,
         companyId: compId,
-        companyName: companyName.trim(),
+        companyName: companyName!.trim(),
         initials,
         title: 'Company Owner',
       };
@@ -738,10 +1100,10 @@ async function startServer(): Promise<void> {
       db.users.push(newUser);
       db.platformUsers.unshift({
         id: `pu-${Date.now()}`,
-        name: contactName.trim(),
+        name: contactName!.trim(),
         email: normalizedEmail,
         role: 'company',
-        companyName: companyName.trim(),
+        companyName: companyName!.trim(),
         status: 'Active',
         lastLogin: 'Just now',
       });
@@ -749,10 +1111,10 @@ async function startServer(): Promise<void> {
         id: `act-${Date.now()}`,
         scope: 'admin',
         type: 'company',
-        message: `New company registered — ${newCompany.name}${phone ? ` (${phone.trim()})` : ''}`,
+        message: `New company registered — ${newCompany.name} (${normalizedPhone}) · awaiting Moolre payment`,
         timeAgo: 'Just now',
         createdAt: new Date().toISOString(),
-        statusLabel: 'Pending',
+        statusLabel: 'Pending Payment',
         tone: 'amber',
       });
 
@@ -761,8 +1123,9 @@ async function startServer(): Promise<void> {
 
     const safeUser = dbStore.sanitizeUser(createdUser);
     const token = createSessionForUser(safeUser, res);
+    const accessLock = evaluateCompanyAccessLock(createdCompany);
     broadcastEvent('company:updated', createdCompany);
-    res.status(201).json({ user: safeUser, company: createdCompany, token });
+    res.status(201).json({ user: safeUser, company: createdCompany, accessLock, token });
   });
 
   app.get('/api/auth/session', (req, res) => {
@@ -820,6 +1183,51 @@ async function startServer(): Promise<void> {
   app.get('/api/company/overview', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
     const db = dbStore.read();
     const companyId = req.authUser!.companyId ?? '';
+    const companyProfile = db.companies.find((c) => c.id === companyId) ?? null;
+    const accessLock = evaluateCompanyAccessLock(companyProfile);
+    const companyInvoices = db.invoices.filter((i) => i.companyId === companyId);
+    const moolrePayments = db.moolrePayments.filter((p) => p.companyId === companyId).slice(0, 25);
+    const moolreConfigured = getMoolreEnvConfig().configured;
+    const smsGatewayConfigured = Boolean(
+      process.env.SASUSYNC_API_KEY?.trim() && process.env.SASUSYNC_SENDER_ID?.trim(),
+    );
+
+    if (accessLock.locked) {
+      res.json({
+        companyName: companyProfile?.name ?? req.authUser!.companyName ?? 'Company Workspace',
+        companyProfile,
+        accessLock,
+        moolreConfigured,
+        moolrePayments,
+        kpis: {
+          guardsOnDuty: 0,
+          totalGuards: 0,
+          activeLocations: 0,
+          openIncidents: 0,
+          attendanceRate: 0,
+        },
+        liveMapGuards: [],
+        allGuards: [],
+        locations: [],
+        topLocations: [],
+        recentActivity: [],
+        incidentSeries: [],
+        incidents: [],
+        occurrences: [],
+        schedules: [],
+        attendance: [],
+        shiftReports: [],
+        clients: [],
+        supervisors: [],
+        announcements: [],
+        invoices: companyInvoices,
+        smsTransactions: [],
+        sosAlerts: [],
+        smsGatewayConfigured,
+      });
+      return;
+    }
+
     const companyGuards = db.guards.filter((g) => g.companyId === companyId);
     const companyLocations = db.locations.filter((l) => l.companyId === companyId);
     const companyIncidents = db.incidents.filter((i) => i.companyId === companyId);
@@ -833,7 +1241,6 @@ async function startServer(): Promise<void> {
     const companyActivities = db.activities
       .filter((a) => a.scope === 'company' && (!a.companyId || a.companyId === companyId))
       .slice(0, 8);
-    const companyProfile = db.companies.find((c) => c.id === companyId) ?? null;
 
     const kpis = computeCompanyMetrics(
       companyGuards,
@@ -860,6 +1267,9 @@ async function startServer(): Promise<void> {
     res.json({
       companyName: companyProfile?.name ?? req.authUser!.companyName ?? 'Company Workspace',
       companyProfile,
+      accessLock,
+      moolreConfigured,
+      moolrePayments,
       kpis,
       liveMapGuards: enrichedLiveGuards,
       allGuards: enrichedGuards,
@@ -875,18 +1285,354 @@ async function startServer(): Promise<void> {
       clients: companyClients,
       supervisors: enrichedSupervisors,
       announcements: companyAnnouncements,
-      invoices: db.invoices.filter((i) => i.companyId === companyId),
+      invoices: companyInvoices,
       smsTransactions: db.smsTransactions.filter((s) => s.companyId === companyId).slice(0, 50),
       sosAlerts: sortSosAlertsByUrgency(
         db.sosAlerts.filter((a) => a.companyId === companyId),
       ).slice(0, 50),
-      smsGatewayConfigured: Boolean(
-        process.env.SASUSYNC_API_KEY?.trim() && process.env.SASUSYNC_SENDER_ID?.trim(),
-      ),
+      smsGatewayConfigured,
     });
   });
 
-  app.get('/api/company/sms-logs', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.get('/api/company/billing/summary', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+    const db = dbStore.read();
+    const companyId = req.authUser!.companyId ?? '';
+    const comp = db.companies.find((c) => c.id === companyId) ?? null;
+    res.json({
+      companyProfile: comp,
+      accessLock: evaluateCompanyAccessLock(comp),
+      moolreConfigured: getMoolreEnvConfig().configured,
+      monthlyFeeGhs: MONTHLY_SUBSCRIPTION_FEE_GHS,
+      invoices: db.invoices.filter((i) => i.companyId === companyId),
+      moolrePayments: db.moolrePayments.filter((p) => p.companyId === companyId).slice(0, 30),
+    });
+  });
+
+  app.post('/api/company/billing/moolre/checkout', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+    const companyId = req.authUser!.companyId ?? '';
+    const db = dbStore.read();
+    const comp = db.companies.find((c) => c.id === companyId);
+    if (!comp) {
+      res.status(404).json({ error: 'Company account not found' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { channel?: string; payerPhone?: string };
+    const validation = validateMoolreCheckoutInput(body);
+    if (!validation.valid || !validation.channel) {
+      res.status(400).json({ error: validation.error ?? 'Invalid Moolre checkout request' });
+      return;
+    }
+
+    const cfg = getMoolreEnvConfig();
+    if (!cfg.configured) {
+      res.status(503).json({
+        error:
+          'Moolre payment gateway is not configured on this server yet. Set MOOLRE_API_USER, MOOLRE_API_PUBKEY, MOOLRE_API_KEY, and MOOLRE_ACCOUNT_NUMBER.',
+        code: 'MOOLRE_NOT_CONFIGURED',
+      });
+      return;
+    }
+
+    const amountNumber = MONTHLY_SUBSCRIPTION_FEE_GHS;
+    const amountStr = amountNumber.toFixed(2);
+    const externalRef = `SGOPS-${comp.id.slice(-6).toUpperCase()}-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const appBase = resolveAppBaseUrl(req);
+    const callbackUrl = appBase ? `${appBase}/api/billing/moolre/webhook` : undefined;
+    const redirectUrl = appBase ? `${appBase}/company/subscription?ref=${encodeURIComponent(externalRef)}` : undefined;
+    const purpose: MoolrePaymentRecord['purpose'] =
+      comp.approvalStatus === 'Approved' ? 'monthly_renewal' : 'initial_onboarding';
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    let paymentLinkUrl: string | undefined;
+    let moolreTransactionId: string | undefined;
+    let immediateTxStatus: number | null = null;
+    let providerMessage = '';
+
+    try {
+      const endpoint =
+        validation.channel === 'LINK'
+          ? `${cfg.baseUrl}/embed/link`
+          : `${cfg.baseUrl}/open/transact/payment`;
+
+      const payload =
+        validation.channel === 'LINK'
+          ? {
+              type: 1,
+              amount: amountStr,
+              currency: 'GHS',
+              accountnumber: cfg.accountNumber,
+              email: comp.contactEmail,
+              externalref: externalRef,
+              reusable: '0',
+              callback: callbackUrl,
+              redirect: redirectUrl,
+              reference: `Sentinel GuardOps Monthly Subscription (${comp.name})`,
+            }
+          : {
+              type: 1,
+              channel: validation.channel,
+              currency: 'GHS',
+              payer: validation.payerPhone,
+              amount: amountStr,
+              externalref: externalRef,
+              accountnumber: cfg.accountNumber,
+              reference: `Sentinel GuardOps Monthly Subscription (${comp.name})`,
+            };
+
+      const moolreRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'X-API-USER': cfg.apiUser,
+          'X-API-PUBKEY': cfg.apiPubKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      const rawText = await moolreRes.text();
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        parsed = { raw: rawText };
+      }
+
+      const dataObj =
+        parsed.data && typeof parsed.data === 'object'
+          ? (parsed.data as Record<string, unknown>)
+          : parsed;
+
+      providerMessage = typeof parsed.message === 'string' ? parsed.message : '';
+      if (!moolreRes.ok || parsed.status === 0) {
+        res.status(502).json({
+          error: providerMessage || `Moolre checkout failed (HTTP ${moolreRes.status})`,
+          code: 'MOOLRE_CHECKOUT_FAILED',
+        });
+        return;
+      }
+
+      const rawLink = dataObj.authorization_url ?? dataObj.link ?? dataObj.url ?? parsed.authorization_url ?? parsed.url;
+      if (typeof rawLink === 'string' && rawLink.trim()) {
+        paymentLinkUrl = rawLink.trim();
+      }
+      if (dataObj.transactionid) {
+        moolreTransactionId = String(dataObj.transactionid);
+      }
+      if (dataObj.txstatus !== undefined) {
+        const parsedStatus = Number(dataObj.txstatus);
+        if (Number.isFinite(parsedStatus)) immediateTxStatus = parsedStatus;
+      }
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to connect to Moolre API',
+        code: 'MOOLRE_NETWORK_ERROR',
+      });
+      return;
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    const nowIso = new Date().toISOString();
+    const periodLabel = new Date().toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+    const { invoice, payment } = dbStore.mutate((mutDb) => {
+      const targetComp = mutDb.companies.find((c) => c.id === comp.id)!;
+      const invId = `INV-${new Date().getFullYear()}-${String(1100 + mutDb.invoices.length + 1)}`;
+      const newInv: BillingInvoiceRecord = {
+        id: invId,
+        companyId: targetComp.id,
+        companyName: targetComp.name,
+        planName: targetComp.planName,
+        amount: amountNumber,
+        period: periodLabel,
+        status: 'Pending',
+        issuedAt: nowIso.slice(0, 10),
+        externalRef,
+        provider: 'Moolre',
+        channel: validation.channel,
+      };
+      const newPayment: MoolrePaymentRecord = {
+        id: `moolre-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        externalRef,
+        companyId: targetComp.id,
+        companyName: targetComp.name,
+        invoiceId: invId,
+        amount: amountNumber,
+        currency: 'GHS',
+        channel: validation.channel!,
+        payerPhone: validation.payerPhone,
+        paymentLinkUrl,
+        moolreTransactionId,
+        purpose,
+        status: 'Pending',
+        createdAt: nowIso,
+      };
+      mutDb.invoices.unshift(newInv);
+      mutDb.moolrePayments.unshift(newPayment);
+      targetComp.latestPaymentRef = externalRef;
+      targetComp.latestPaymentProvider = 'Moolre';
+      targetComp.latestPaymentChannel = validation.channel;
+      if (targetComp.paymentStatus !== 'Paid') {
+        targetComp.paymentStatus = 'Pending Verification';
+      }
+      return { invoice: newInv, payment: newPayment };
+    });
+
+    let settled: Awaited<ReturnType<typeof settleConfirmedMoolrePayment>> = null;
+    if (immediateTxStatus === 1) {
+      settled = await settleConfirmedMoolrePayment({
+        externalRef,
+        moolreTransactionId,
+        paidAmount: amountNumber,
+      });
+    }
+
+    res.status(201).json({
+      payment: settled?.payment ?? payment,
+      invoice: settled?.invoice ?? invoice,
+      paymentLinkUrl,
+      message:
+        settled
+          ? 'Moolre payment confirmed.'
+          : validation.channel === 'LINK'
+            ? providerMessage || 'Moolre checkout link generated. Complete payment to proceed.'
+            : providerMessage || 'MoMo payment prompt sent to your phone. Approve the prompt, then click Verify Payment.',
+      settled: Boolean(settled),
+      accessLock: evaluateCompanyAccessLock(settled?.company ?? dbStore.read().companies.find((c) => c.id === comp.id) ?? comp),
+    });
+  });
+
+  app.post('/api/company/billing/moolre/verify', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+    const companyId = req.authUser!.companyId ?? '';
+    const externalRef = String((req.body as { externalRef?: string })?.externalRef ?? '').trim();
+    if (!externalRef) {
+      res.status(400).json({ error: 'Moolre transaction reference (externalRef) is required' });
+      return;
+    }
+
+    const db = dbStore.read();
+    const existingPayment = db.moolrePayments.find(
+      (p) => p.externalRef === externalRef && p.companyId === companyId,
+    );
+    if (!existingPayment) {
+      res.status(404).json({ error: 'Moolre payment reference not found for this company' });
+      return;
+    }
+
+    if (existingPayment.status === 'Paid') {
+      const comp = db.companies.find((c) => c.id === companyId) ?? null;
+      res.json({
+        paid: true,
+        status: 'Paid',
+        payment: existingPayment,
+        company: comp,
+        accessLock: evaluateCompanyAccessLock(comp),
+      });
+      return;
+    }
+
+    const statusCheck = await queryMoolreTransactionStatus(externalRef);
+    if (statusCheck.txstatus === 1) {
+      const settled = await settleConfirmedMoolrePayment({
+        externalRef,
+        moolreTransactionId: statusCheck.transactionId,
+        paidAmount: statusCheck.amount,
+      });
+      if (!settled) {
+        res.status(404).json({ error: 'Unable to settle payment record' });
+        return;
+      }
+      res.json({
+        paid: true,
+        status: 'Paid',
+        payment: settled.payment,
+        invoice: settled.invoice,
+        company: settled.company,
+        adminSmsDispatch: settled.adminSmsDispatch,
+        accessLock: evaluateCompanyAccessLock(settled.company),
+      });
+      return;
+    }
+
+    if (statusCheck.txstatus === 2) {
+      dbStore.mutate((mutDb) => {
+        const p = mutDb.moolrePayments.find((item) => item.externalRef === externalRef);
+        if (p) p.status = 'Failed';
+      });
+      res.json({
+        paid: false,
+        status: 'Failed',
+        message: statusCheck.rawMessage || 'Moolre reported this transaction failed or was cancelled.',
+      });
+      return;
+    }
+
+    res.json({
+      paid: false,
+      status: 'Pending',
+      message: statusCheck.rawMessage || 'Payment is still awaiting confirmation on Moolre.',
+    });
+  });
+
+  app.post('/api/billing/moolre/webhook', async (req: RawBodyRequest, res) => {
+    const cfg = getMoolreEnvConfig();
+    if (cfg.webhookSecret) {
+      const sigHeader = req.headers['x-moolre-signature'];
+      const sigStr = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
+      if (!verifyMoolreSignature(req.rawBody, sigStr, cfg.webhookSecret)) {
+        res.status(401).json({ error: 'Invalid Moolre webhook signature' });
+        return;
+      }
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const dataObj =
+      body.data && typeof body.data === 'object'
+        ? (body.data as Record<string, unknown>)
+        : body;
+    const externalRef = String(dataObj.externalref ?? '').trim();
+    if (!externalRef) {
+      res.status(400).json({ error: 'externalref is required' });
+      return;
+    }
+
+    const existing = dbStore.read().moolrePayments.find((p) => p.externalRef === externalRef);
+    if (!existing) {
+      res.status(404).json({ error: 'Payment reference not found' });
+      return;
+    }
+
+    let confirmedPaid = Number(dataObj.txstatus) === 1;
+    let moolreTxId = dataObj.transactionid ? String(dataObj.transactionid) : undefined;
+    let paidAmount = Number(dataObj.amount ?? dataObj.value);
+
+    // Defense in depth: if webhook secret isn't set, independently verify with Moolre Status API before crediting!
+    if (confirmedPaid && !cfg.webhookSecret && cfg.configured) {
+      const verified = await queryMoolreTransactionStatus(externalRef);
+      confirmedPaid = verified.txstatus === 1;
+      if (verified.transactionId) moolreTxId = verified.transactionId;
+      if (verified.amount) paidAmount = verified.amount;
+    }
+
+    if (confirmedPaid) {
+      await settleConfirmedMoolrePayment({
+        externalRef,
+        moolreTransactionId: moolreTxId,
+        paidAmount: Number.isFinite(paidAmount) ? paidAmount : undefined,
+      });
+    } else if (Number(dataObj.txstatus) === 2) {
+      dbStore.mutate((db) => {
+        const p = db.moolrePayments.find((item) => item.externalRef === externalRef);
+        if (p && p.status !== 'Paid') p.status = 'Failed';
+      });
+    }
+
+    res.json({ received: true, externalRef });
+  });
+
+  app.get('/api/company/sms-logs', requireAuth, requireRole(['company']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const db = dbStore.read();
     const companyId = req.authUser!.companyId ?? '';
     res.json({
@@ -897,7 +1643,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/company/sms/status/:taskId', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+  app.post('/api/company/sms/status/:taskId', requireAuth, requireRole(['company']), requireActiveCompanySubscription, async (req: AuthedRequest, res) => {
     const taskId = String(req.params.taskId || '').trim();
     if (!taskId) {
       res.status(400).json({ error: 'Task ID is required' });
@@ -931,7 +1677,7 @@ async function startServer(): Promise<void> {
     res.status(providerRes.status).json({ statusPayload: payload, transaction: existingTx });
   });
 
-  app.get('/api/company/live-map', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.get('/api/company/live-map', requireAuth, requireRole(['company']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const db = dbStore.read();
     const companyId = req.authUser!.companyId ?? '';
     const companyGuards = db.guards.filter((g) => g.companyId === companyId);
@@ -946,7 +1692,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/company/supervisors', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+  app.post('/api/company/supervisors', requireAuth, requireRole(['company']), requireActiveCompanySubscription, async (req: AuthedRequest, res) => {
     const { name, email, phone } = req.body as {
       name?: string;
       email?: string;
@@ -1052,7 +1798,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.patch('/api/company/supervisors/:id', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.patch('/api/company/supervisors/:id', requireAuth, requireRole(['company']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const supervisorId = req.params.id;
     const companyId = req.authUser!.companyId ?? '';
     const body = req.body as {
@@ -1166,7 +1912,7 @@ async function startServer(): Promise<void> {
     res.json({ supervisor: result.supervisor });
   });
 
-  app.delete('/api/company/supervisors/:id', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.delete('/api/company/supervisors/:id', requireAuth, requireRole(['company']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const supervisorId = req.params.id;
     const companyId = req.authUser!.companyId ?? '';
 
@@ -1249,7 +1995,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, deletedSupervisorId: supervisorId });
   });
 
-  app.post('/api/company/guards', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+  app.post('/api/company/guards', requireAuth, requireRole(['company']), requireActiveCompanySubscription, async (req: AuthedRequest, res) => {
     const { name, email, phone, locationId, postName, shiftType } = req.body as {
       name?: string;
       email?: string;
@@ -1401,7 +2147,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.patch('/api/company/guards/:id', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.patch('/api/company/guards/:id', requireAuth, requireRole(['company']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const guardId = req.params.id;
     const companyId = req.authUser!.companyId ?? '';
     const body = req.body as {
@@ -1578,7 +2324,7 @@ async function startServer(): Promise<void> {
     res.json({ guard: result.guard });
   });
 
-  app.delete('/api/company/guards/:id', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.delete('/api/company/guards/:id', requireAuth, requireRole(['company']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const guardId = req.params.id;
     const companyId = req.authUser!.companyId ?? '';
 
@@ -1669,7 +2415,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, deletedGuardId: guardId });
   });
 
-  app.post('/api/company/locations', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+  app.post('/api/company/locations', requireAuth, requireRole(['company']), requireActiveCompanySubscription, async (req: AuthedRequest, res) => {
     const { name, clientId, address, zone, supervisorId, latitude, longitude } = req.body as {
       name?: string;
       clientId?: string;
@@ -1739,7 +2485,7 @@ async function startServer(): Promise<void> {
     res.status(201).json({ location: created });
   });
 
-  app.post('/api/company/locations/:id/coordinates', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.post('/api/company/locations/:id/coordinates', requireAuth, requireRole(['company']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const locationId = req.params.id;
     const coords = parseCoordinatePair(
       (req.body as { latitude?: unknown }).latitude,
@@ -1784,7 +2530,7 @@ async function startServer(): Promise<void> {
     res.json(result);
   });
 
-  app.post('/api/company/clients', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+  app.post('/api/company/clients', requireAuth, requireRole(['company']), requireActiveCompanySubscription, async (req: AuthedRequest, res) => {
     const body = req.body as {
       clientName?: string;
       industry?: string;
@@ -1919,7 +2665,7 @@ async function startServer(): Promise<void> {
     res.status(201).json({ client, location, smsDispatch });
   });
 
-  app.post('/api/company/stations/:id/assign', requireAuth, requireRole(['company']), async (req: AuthedRequest, res) => {
+  app.post('/api/company/stations/:id/assign', requireAuth, requireRole(['company']), requireActiveCompanySubscription, async (req: AuthedRequest, res) => {
     const locationId = req.params.id;
     const companyId = req.authUser!.companyId ?? '';
     const companyName = req.authUser!.companyName ?? 'Sentinel GuardOps';
@@ -2287,7 +3033,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/company/reports/:id/verify', requireAuth, requireRole(['company']), (req: AuthedRequest, res) => {
+  app.post('/api/company/reports/:id/verify', requireAuth, requireRole(['company']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const companyId = req.authUser!.companyId ?? '';
     const report = dbStore.mutate((db) => {
       const target = db.shiftReports.find((r) => r.id === req.params.id && r.companyId === companyId);
@@ -2315,7 +3061,7 @@ async function startServer(): Promise<void> {
     res.json({ report });
   });
 
-  app.post('/api/company/incidents/:id/status', requireAuth, requireRole(['company', 'supervisor']), (req: AuthedRequest, res) => {
+  app.post('/api/company/incidents/:id/status', requireAuth, requireRole(['company', 'supervisor']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const { status } = req.body as { status?: 'Open' | 'Investigating' | 'Resolved' | 'Escalated' };
     if (!status) {
       res.status(400).json({ error: 'Status is required' });
@@ -2347,7 +3093,7 @@ async function startServer(): Promise<void> {
     res.json({ incident: updated });
   });
 
-  app.post('/api/company/sos/:id/acknowledge', requireAuth, requireRole(['company', 'supervisor']), (req: AuthedRequest, res) => {
+  app.post('/api/company/sos/:id/acknowledge', requireAuth, requireRole(['company', 'supervisor']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const companyId = req.authUser!.companyId ?? '';
     const actorRole = req.authUser!.role;
     const actorId = req.authUser!.id;
@@ -2393,7 +3139,7 @@ async function startServer(): Promise<void> {
     res.json({ alert: updated });
   });
 
-  app.post('/api/company/sos/:id/resolve', requireAuth, requireRole(['company', 'supervisor']), (req: AuthedRequest, res) => {
+  app.post('/api/company/sos/:id/resolve', requireAuth, requireRole(['company', 'supervisor']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const companyId = req.authUser!.companyId ?? '';
     const actorRole = req.authUser!.role;
     const actorId = req.authUser!.id;
@@ -2443,7 +3189,7 @@ async function startServer(): Promise<void> {
     res.json({ alert: updated });
   });
 
-  app.post('/api/announcements', requireAuth, requireRole(['company', 'supervisor']), (req: AuthedRequest, res) => {
+  app.post('/api/announcements', requireAuth, requireRole(['company', 'supervisor']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const { title, body, audience, priority } = req.body as {
       title?: string;
       body?: string;
@@ -2473,7 +3219,7 @@ async function startServer(): Promise<void> {
     res.status(201).json({ announcement: created });
   });
 
-  app.post('/api/company/schedules', requireAuth, requireRole(['company', 'supervisor']), (req: AuthedRequest, res) => {
+  app.post('/api/company/schedules', requireAuth, requireRole(['company', 'supervisor']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const { locationId, shiftType, date, startTime, endTime, guardId } = req.body as {
       locationId?: string;
       shiftType?: 'Day' | 'Evening' | 'Night';
@@ -2529,6 +3275,32 @@ async function startServer(): Promise<void> {
     const db = dbStore.read();
     const supId = req.authUser!.id;
     const companyId = req.authUser!.companyId ?? '';
+    const comp = db.companies.find((c) => c.id === companyId) ?? null;
+    const accessLock = evaluateCompanyAccessLock(comp);
+
+    if (accessLock.locked) {
+      res.json({
+        supervisor: req.authUser,
+        accessLock,
+        kpis: {
+          assignedGuards: 0,
+          guardsOnDuty: 0,
+          incidentsNeedingAttention: 0,
+          reportsAwaitingReview: 0,
+          avgResponseMinutes: 0,
+        },
+        assignedGuards: [],
+        assignedLocations: [],
+        occurrences: [],
+        incidents: [],
+        shiftReports: [],
+        schedules: [],
+        attendance: [],
+        announcements: [],
+      });
+      return;
+    }
+
     const assignedGuards = db.guards.filter((g) => g.supervisorId === supId);
     const assignedLocations = db.locations.filter((l) => l.supervisorId === supId);
     const occurrences = db.occurrences.filter((o) => o.supervisorId === supId);
@@ -2547,6 +3319,7 @@ async function startServer(): Promise<void> {
 
     res.json({
       supervisor: req.authUser,
+      accessLock,
       kpis,
       assignedGuards,
       assignedLocations,
@@ -2559,7 +3332,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/supervisor/occurrences/:id/acknowledge', requireAuth, requireRole(['supervisor']), (req, res) => {
+  app.post('/api/supervisor/occurrences/:id/acknowledge', requireAuth, requireRole(['supervisor']), requireActiveCompanySubscription, (req, res) => {
     const updated = dbStore.mutate((db) => {
       const occ = db.occurrences.find((o) => o.id === req.params.id);
       if (!occ) return null;
@@ -2574,7 +3347,7 @@ async function startServer(): Promise<void> {
     res.json({ occurrence: updated });
   });
 
-  app.post('/api/supervisor/reports/:id/review', requireAuth, requireRole(['supervisor']), (req: AuthedRequest, res) => {
+  app.post('/api/supervisor/reports/:id/review', requireAuth, requireRole(['supervisor']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const { action, reason } = req.body as { action?: 'finalize' | 'return'; reason?: string };
     if (!action || (action !== 'finalize' && action !== 'return')) {
       res.status(400).json({ error: 'Invalid review action' });
@@ -2647,12 +3420,16 @@ async function startServer(): Promise<void> {
     const db = dbStore.read();
     const guardId = req.authUser!.id;
     const guard = db.guards.find((g) => g.id === guardId) ?? null;
+    const companyId = guard?.companyId ?? req.authUser!.companyId ?? '';
+    const comp = db.companies.find((c) => c.id === companyId) ?? null;
+    const accessLock = evaluateCompanyAccessLock(comp);
 
-      if (!guard) {
+    if (!guard || accessLock.locked) {
       res.json({
-        guard: null,
+        guard: accessLock.locked ? null : guard,
         user: req.authUser,
-        companyName: req.authUser!.companyName ?? 'Company Workspace',
+        accessLock,
+        companyName: comp?.name ?? req.authUser!.companyName ?? 'Company Workspace',
         isOnDuty: false,
         shiftStartedIso: null,
         activeSosAlert: null,
@@ -2671,8 +3448,9 @@ async function startServer(): Promise<void> {
     res.json({
       guard,
       user: req.authUser,
+      accessLock,
       companyName:
-        db.companies.find((c) => c.id === guard.companyId)?.name ??
+        comp?.name ??
         req.authUser!.companyName ??
         'Company Workspace',
       isOnDuty,
@@ -2684,7 +3462,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/guard/report-duty', requireAuth, requireRole(['guard']), (req: AuthedRequest, res) => {
+  app.post('/api/guard/report-duty', requireAuth, requireRole(['guard']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const guardId = req.authUser!.id;
     const body = (req.body ?? {}) as {
       latitude?: unknown;
@@ -2775,7 +3553,7 @@ async function startServer(): Promise<void> {
     res.json(result);
   });
 
-  app.post('/api/guard/location', requireAuth, requireRole(['guard']), (req: AuthedRequest, res) => {
+  app.post('/api/guard/location', requireAuth, requireRole(['guard']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const body = (req.body ?? {}) as {
       latitude?: unknown;
       longitude?: unknown;
@@ -2819,7 +3597,7 @@ async function startServer(): Promise<void> {
     res.json({ guard: updatedGuard });
   });
 
-  app.post('/api/guard/occurrences', requireAuth, requireRole(['guard']), (req: AuthedRequest, res) => {
+  app.post('/api/guard/occurrences', requireAuth, requireRole(['guard']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const { category, description, evidenceUrl, evidenceType, latitude, longitude, accuracy } = req.body as {
       category?: string;
       description?: string;
@@ -2898,7 +3676,7 @@ async function startServer(): Promise<void> {
     res.status(201).json({ occurrence: result.occ });
   });
 
-  app.post('/api/guard/incidents', requireAuth, requireRole(['guard']), (req: AuthedRequest, res) => {
+  app.post('/api/guard/incidents', requireAuth, requireRole(['guard']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const { type, severity, description, locationName, evidenceUrl, latitude, longitude, accuracy } = req.body as {
       type?: string;
       severity?: string;
@@ -2981,7 +3759,7 @@ async function startServer(): Promise<void> {
     res.status(201).json({ incident: result.inc });
   });
 
-  app.post('/api/guard/sos', requireAuth, requireRole(['guard']), async (req: AuthedRequest, res) => {
+  app.post('/api/guard/sos', requireAuth, requireRole(['guard']), requireActiveCompanySubscription, async (req: AuthedRequest, res) => {
     const body = (req.body ?? {}) as {
       latitude?: unknown;
       longitude?: unknown;
@@ -3163,7 +3941,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/guard/close-shift', requireAuth, requireRole(['guard']), (req: AuthedRequest, res) => {
+  app.post('/api/guard/close-shift', requireAuth, requireRole(['guard']), requireActiveCompanySubscription, (req: AuthedRequest, res) => {
     const { handoverNotes, finalSummary, reviewedConfirmed } = req.body as {
       handoverNotes?: string;
       finalSummary?: string;
@@ -3286,6 +4064,14 @@ async function startServer(): Promise<void> {
       systemHealth: db.systemHealth,
       platformUsers: db.platformUsers,
       invoices: db.invoices,
+      moolrePayments: db.moolrePayments.slice(0, 50),
+      billingConfig: {
+        moolreConfigured: getMoolreEnvConfig().configured,
+        smsGatewayConfigured: Boolean(
+          process.env.SASUSYNC_API_KEY?.trim() && process.env.SASUSYNC_SENDER_ID?.trim(),
+        ),
+        superAdminPhone: resolveSuperAdminNotificationPhone(),
+      },
       supportTickets: db.supportTickets,
       auditLogs: db.auditLogs,
       maintenance: db.maintenance,
@@ -3299,6 +4085,54 @@ async function startServer(): Promise<void> {
         failedMessages: db.smsTransactions.filter((s) => s.status === 'failed').length,
       },
     });
+  });
+
+  app.post('/api/admin/billing-settings', requireAuth, requireRole(['admin']), (req: AuthedRequest, res) => {
+    const { superAdminPhone } = (req.body ?? {}) as { superAdminPhone?: string };
+    const trimmed = String(superAdminPhone ?? '').trim();
+    if (trimmed && !isValidSmsPhoneNumber(trimmed)) {
+      res.status(400).json({ error: 'Please enter a valid Super-Admin notification phone number.' });
+      return;
+    }
+    const normalized = trimmed ? normalizePhoneForSms(trimmed) : '';
+    dbStore.mutate((db) => {
+      db.platformSettings = {
+        ...(db.platformSettings ?? {}),
+        superAdminPhone: normalized,
+      };
+      db.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        actor: req.authUser!.name,
+        role: 'Super Admin',
+        action: 'Updated Payment Notification Phone',
+        target: normalized || 'Cleared',
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
+        ipAddress: resolveClientIp(req),
+      });
+    });
+    res.json({
+      superAdminPhone: resolveSuperAdminNotificationPhone(),
+      moolreConfigured: getMoolreEnvConfig().configured,
+      smsGatewayConfigured: Boolean(
+        process.env.SASUSYNC_API_KEY?.trim() && process.env.SASUSYNC_SENDER_ID?.trim(),
+      ),
+    });
+  });
+
+  app.post('/api/admin/subscriptions/check-reminders', requireAuth, requireRole(['admin']), async (req: AuthedRequest, res) => {
+    const result = await runRenewalReminderSweep(req);
+    dbStore.mutate((db) => {
+      db.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        actor: req.authUser!.name,
+        role: 'Super Admin',
+        action: 'Renewal SMS Sweep',
+        target: `${result.remindedCompanyIds.length} company reminder(s) sent`,
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
+        ipAddress: resolveClientIp(req),
+      });
+    });
+    res.json(result);
   });
 
   app.post('/api/admin/maintenance', requireAuth, requireRole(['admin']), (req: AuthedRequest, res) => {
@@ -3516,39 +4350,73 @@ async function startServer(): Promise<void> {
     res.json({ invoice: updated });
   });
 
-  app.post('/api/admin/companies/:id/manage', requireAuth, requireRole(['admin']), (req: AuthedRequest, res) => {
-    const { action } = req.body as { action?: 'approve' | 'suspend' | 'activate' | 'renew' };
+  app.post('/api/admin/companies/:id/manage', requireAuth, requireRole(['admin']), async (req: AuthedRequest, res) => {
+    const { action, forceWithoutPayment } = req.body as {
+      action?: 'approve' | 'suspend' | 'activate' | 'renew';
+      forceWithoutPayment?: boolean;
+    };
     if (!action) {
       res.status(400).json({ error: 'Action is required' });
       return;
     }
+
+    const existingComp = dbStore.read().companies.find((c) => c.id === req.params.id);
+    if (!existingComp) {
+      res.status(404).json({ error: 'Company not found' });
+      return;
+    }
+
+    if (action === 'approve' && existingComp.paymentStatus !== 'Paid' && !forceWithoutPayment) {
+      res.status(400).json({
+        error:
+          'This company has not completed a verified Moolre payment yet. Confirm payment or choose override approval.',
+        code: 'PAYMENT_NOT_VERIFIED',
+      });
+      return;
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const updated = dbStore.mutate((db) => {
       const comp = db.companies.find((c) => c.id === req.params.id);
       if (!comp) return null;
+
       if (action === 'approve') {
         comp.approvalStatus = 'Approved';
-        if (comp.subscriptionStatus === 'Trial') {
-          comp.subscriptionStatus = 'Active';
-          comp.monthlyFee = comp.planName === 'Enterprise' ? 1450 : 650;
-        }
+        comp.subscriptionStatus = 'Active';
+        comp.monthlyFee = MONTHLY_SUBSCRIPTION_FEE_GHS;
+        comp.subscriptionStartedAt = comp.subscriptionStartedAt ?? nowIso;
+        comp.subscriptionExpiresAt = computeNextMonthlyExpiryIso(comp.subscriptionExpiresAt, nowMs);
+        comp.renewalReminderSentForExpiryIso = undefined;
       } else if (action === 'suspend') {
         comp.approvalStatus = 'Suspended';
       } else if (action === 'activate') {
         comp.approvalStatus = 'Approved';
         comp.subscriptionStatus = 'Active';
-        if (comp.monthlyFee === 0) comp.monthlyFee = 650;
+        comp.monthlyFee = MONTHLY_SUBSCRIPTION_FEE_GHS;
+        if (!comp.subscriptionExpiresAt || new Date(comp.subscriptionExpiresAt).getTime() <= nowMs) {
+          comp.subscriptionExpiresAt = computeNextMonthlyExpiryIso(comp.subscriptionExpiresAt, nowMs);
+        }
       } else if (action === 'renew') {
         comp.subscriptionStatus = 'Active';
         comp.approvalStatus = 'Approved';
+        comp.monthlyFee = MONTHLY_SUBSCRIPTION_FEE_GHS;
+        comp.paymentStatus = 'Paid';
+        comp.latestPaymentPaidAt = nowIso;
+        comp.subscriptionExpiresAt = computeNextMonthlyExpiryIso(comp.subscriptionExpiresAt, nowMs);
+        comp.renewalReminderSentForExpiryIso = undefined;
       }
 
       db.activities.unshift({
         id: `act-${Date.now()}`,
         scope: 'admin',
         type: 'company',
-        message: `Company ${action}d — ${comp.name}`,
+        message:
+          action === 'approve'
+            ? `Super-Admin verified & approved ${comp.name} (active until ${comp.subscriptionExpiresAt?.slice(0, 10)})`
+            : `Company ${action}d — ${comp.name}`,
         timeAgo: 'Just now',
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
         statusLabel: comp.approvalStatus,
         tone: action === 'suspend' ? 'red' : 'emerald',
       });
@@ -3559,7 +4427,7 @@ async function startServer(): Promise<void> {
         role: 'Super Admin',
         action: `Company ${action}`,
         target: comp.name,
-        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
+        timestamp: nowIso.replace('T', ' ').slice(0, 16) + ' UTC',
         ipAddress: resolveClientIp(req),
       });
 
@@ -3571,8 +4439,24 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    let approvalSmsDispatch: SmsTransactionRecord | undefined;
+    if (action === 'approve' && updated.contactPhone) {
+      const loginUrl = resolveAppLoginUrl(req);
+      const approvalMessage = `Sentinel GuardOps Approved: Welcome ${updated.contactPerson}! Your account for ${updated.name} has been verified and activated. Access your dashboard here: ${loginUrl}`;
+      approvalSmsDispatch = await dispatchRealTimeSms({
+        companyId: updated.id,
+        recipientName: updated.contactPerson,
+        recipientRole: 'company',
+        to: updated.contactPhone,
+        category: 'company_approval',
+        message: approvalMessage,
+        messagePreview: `Approval & dashboard link sent to ${updated.name}`,
+        bypassCreditLimit: true,
+      });
+    }
+
     broadcastEvent('company:updated', updated);
-    res.json({ company: updated });
+    res.json({ company: updated, approvalSmsDispatch });
   });
 
   app.delete('/api/admin/companies/:id', requireAuth, requireRole(['admin']), (req: AuthedRequest, res) => {
@@ -3604,6 +4488,7 @@ async function startServer(): Promise<void> {
       db.shiftReports = db.shiftReports.filter((r) => r.companyId !== targetId);
       db.announcements = db.announcements.filter((a) => a.companyId !== targetId);
       db.invoices = db.invoices.filter((i) => i.companyId !== targetId);
+      db.moolrePayments = db.moolrePayments.filter((p) => p.companyId !== targetId);
       db.smsTransactions = db.smsTransactions.filter((s) => s.companyId !== targetId);
       db.sosAlerts = db.sosAlerts.filter((a) => a.companyId !== targetId);
       db.activities = db.activities.filter(
@@ -3656,6 +4541,14 @@ async function startServer(): Promise<void> {
 
   server.listen(3000, '0.0.0.0', () => {
     console.log('Sentinel GuardOps server running on http://localhost:3000');
+    void runRenewalReminderSweep().catch((err) => {
+      console.warn('Initial renewal reminder sweep skipped:', err);
+    });
+    setInterval(() => {
+      void runRenewalReminderSweep().catch((err) => {
+        console.warn('Periodic renewal reminder sweep failed:', err);
+      });
+    }, 6 * 60 * 60 * 1000);
   });
 }
 

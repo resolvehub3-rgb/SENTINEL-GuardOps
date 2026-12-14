@@ -9,11 +9,13 @@ import {
   FileCheck2,
   History,
   Home,
+  Lock,
   LogOut,
   MapPin,
   Moon,
   Navigation,
   Radio,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Siren,
@@ -40,6 +42,7 @@ import {
 } from '../../utils/operations';
 import type {
   AuthUser,
+  CompanyAccessEvaluation,
   GuardRecord,
   GuardShiftHistoryItem,
   IncidentRecord,
@@ -52,6 +55,7 @@ import type {
 interface GuardStatePayload {
   guard: GuardRecord | null;
   user?: AuthUser;
+  accessLock?: CompanyAccessEvaluation;
   companyName?: string;
   isOnDuty: boolean;
   shiftStartedIso: string | null;
@@ -225,7 +229,12 @@ export function GuardMobilePortal() {
       return;
     }
 
-    if (event.startsWith('report:') || event.startsWith('duty:')) {
+    if (
+      event === 'company:updated' ||
+      event === 'billing:updated' ||
+      event.startsWith('report:') ||
+      event.startsWith('duty:')
+    ) {
       void loadState();
     }
   });
@@ -694,6 +703,48 @@ export function GuardMobilePortal() {
       </button>
     )
   ) : null;
+
+  if (!loading && state?.accessLock?.locked) {
+    return (
+      <div className="min-h-screen bg-[#0B1324] text-white flex flex-col items-center justify-center p-6">
+        <div className="max-w-sm w-full rounded-2xl border border-[#1E2E4A] bg-[#121E36] p-6 text-center space-y-5 shadow-2xl">
+          <div className="flex justify-center">
+            <BrandLogo size="md" lightText />
+          </div>
+          <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center mx-auto">
+            <Lock className="w-6 h-6 text-amber-400" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-base font-extrabold tracking-tight">
+              {state.accessLock.title || 'Workspace Access Locked'}
+            </h1>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              {state.accessLock.message ||
+                'Your company subscription is awaiting activation or monthly renewal. Contact your security company management.'}
+            </p>
+          </div>
+          <div className="flex items-center justify-center gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => void loadState()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#10A878] hover:bg-[#0D9167] text-white text-xs font-bold cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh Status
+            </button>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#24395D] hover:bg-white/5 text-slate-200 text-xs font-semibold cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F1F5F9] dark:bg-[#0B1324] text-slate-900 dark:text-slate-100 flex flex-col">

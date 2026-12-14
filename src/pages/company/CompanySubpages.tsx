@@ -26,6 +26,7 @@ import { UserAvatar } from '../../components/common/UserAvatar';
 import { Modal } from '../../components/common/Modal';
 import { EmptyState } from '../../components/common/EmptyState';
 import { LocationAttendanceAnalyticsChart } from '../../components/company/LocationAttendanceAnalyticsChart';
+import { CompanyLockAndBillingGate } from '../../components/company/CompanyLockAndBillingGate';
 import { useToast } from '../../context/ToastContext';
 import {
   ClientRegistrationModal,
@@ -41,11 +42,13 @@ import type {
   AttendanceRecord,
   BillingInvoiceRecord,
   ClientRecord,
+  CompanyAccessEvaluation,
   CompanyAccountRecord,
   DutyScheduleRecord,
   GuardRecord,
   IncidentRecord,
   LocationRecord,
+  MoolrePaymentRecord,
   NotificationRecord,
   OccurrenceRecord,
   ShiftReportRecord,
@@ -57,6 +60,11 @@ interface CompanySubpagesProps {
   activeRoute: string;
   companyName: string;
   companyProfile: CompanyAccountRecord | null;
+  accessLock: CompanyAccessEvaluation;
+  moolreConfigured: boolean;
+  moolrePayments: MoolrePaymentRecord[];
+  initialVerifyRef?: string | null;
+  onRefreshBilling: () => Promise<void> | void;
   guards: GuardRecord[];
   locations: LocationRecord[];
   supervisors: SupervisorRecord[];
@@ -145,6 +153,11 @@ export function CompanySubpages({
   activeRoute,
   companyName,
   companyProfile,
+  accessLock,
+  moolreConfigured,
+  moolrePayments,
+  initialVerifyRef,
+  onRefreshBilling,
   guards,
   locations,
   supervisors,
@@ -2537,6 +2550,9 @@ export function CompanySubpages({
       client_registration: 'Client Registration',
       station_assignment: 'Team Assignment',
       sos_alert: 'SOS Panic Alert',
+      super_admin_payment_alert: 'Super-Admin Moolre Alert',
+      company_approval: 'Company Approval SMS',
+      subscription_reminder: '10-Day Renewal Reminder',
       manual: 'Manual Dispatch',
     };
     const statusLabel: Record<SmsTransactionRecord['status'], string> = {
@@ -2671,81 +2687,20 @@ export function CompanySubpages({
   }
 
   if (activeRoute === 'billing') {
-    const planName = companyProfile?.planName ? `${companyProfile.planName} Plan` : 'No Active Plan';
-    const monthlyFee = companyProfile?.monthlyFee ?? 0;
-    const smsUsed = companyProfile?.smsCreditsUsed ?? 0;
-    const smsLimit = companyProfile?.smsCreditsLimit ?? 0;
-    const activeGuardsCount = companyProfile?.guardsCount ?? guards.length;
-
     return (
-      <div className="space-y-5">
-        <div>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-            Subscription & Billing
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            {companyName} · {planName} (GH₵{monthlyFee.toLocaleString()} / month)
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className={cardCls}>
-            <div className="flex items-center gap-2 text-xs text-slate-400">
-              <CreditCard className="w-4 h-4 text-[#10A878]" />
-              <span>Current Plan</span>
-            </div>
-            <p className="text-xl font-bold mt-2">{planName}</p>
-            <p className="text-xs text-[#10A878] mt-1 font-semibold">
-              {companyProfile?.subscriptionStatus ?? 'Unprovisioned'}
-            </p>
-          </div>
-          <div className={cardCls}>
-            <span className="text-xs text-slate-400">Registered Guards</span>
-            <p className="text-xl font-bold tabular-nums mt-2">{activeGuardsCount}</p>
-            <p className="text-xs text-slate-500 mt-1">
-              Across {companyProfile?.locationsCount ?? locations.length} locations
-            </p>
-          </div>
-          <div className={cardCls}>
-            <span className="text-xs text-slate-400">SMS Alert Credits</span>
-            <p className="text-xl font-bold tabular-nums mt-2">
-              {smsUsed.toLocaleString()} / {smsLimit.toLocaleString()}
-            </p>
-            <p className="text-xs text-slate-500 mt-1">
-              {Math.max(0, smsLimit - smsUsed).toLocaleString()} credits remaining
-            </p>
-          </div>
-        </div>
-
-        <div className={cardCls}>
-          <h3 className="text-sm font-bold mb-3">Billing History</h3>
-          {invoices.length === 0 ? (
-            <EmptyState
-              title="No invoices issued yet"
-              description="Platform billing invoices for this company workspace will appear here."
-              icon={CreditCard}
-            />
-          ) : (
-            <div className="space-y-2.5">
-              {invoices.map((inv) => (
-                <div
-                  key={inv.id}
-                  className="flex items-center justify-between py-2.5 border-b last:border-b-0 border-slate-100 dark:border-[#1D2D4A] text-xs"
-                >
-                  <div>
-                    <p className="font-bold font-mono-tabular">{inv.id}</p>
-                    <p className="text-slate-500">{inv.period} · {inv.planName}</p>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="font-bold tabular-nums">GH₵{inv.amount.toLocaleString()}</span>
-                    <StatusBadge label={inv.status} compact />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
+      <CompanyLockAndBillingGate
+        mode="billing-page"
+        companyName={companyName}
+        companyProfile={companyProfile}
+        accessLock={accessLock}
+        moolreConfigured={moolreConfigured}
+        invoices={invoices}
+        moolrePayments={moolrePayments}
+        activeGuardsCount={companyProfile?.guardsCount ?? guards.length}
+        locationsCount={companyProfile?.locationsCount ?? locations.length}
+        initialVerifyRef={initialVerifyRef}
+        onRefreshData={onRefreshBilling}
+      />
     );
   }
 

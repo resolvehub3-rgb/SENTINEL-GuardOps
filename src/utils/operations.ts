@@ -1,11 +1,13 @@
 import type {
   BillingInvoiceRecord,
   ClientRecord,
+  CompanyAccessEvaluation,
   CompanyAccountRecord,
   GuardRecord,
   IncidentRecord,
   LocationRecord,
   MaintenanceConfig,
+  MoolrePaymentChannel,
   ShiftReportRecord,
   SosAlertRecord,
   SystemServiceHealthRecord,
@@ -240,6 +242,7 @@ export function validateCompanyRegistrationInput(input: {
   companyName?: string;
   contactName?: string;
   email?: string;
+  phone?: string;
   password?: string;
 }): { valid: boolean; error?: string } {
   if (!input.companyName || input.companyName.trim().length < 2) {
@@ -247,6 +250,12 @@ export function validateCompanyRegistrationInput(input: {
   }
   if (!input.contactName || input.contactName.trim().length < 2) {
     return { valid: false, error: 'Please enter a primary contact full name.' };
+  }
+  if (!isValidSmsPhoneNumber(input.phone)) {
+    return {
+      valid: false,
+      error: 'Please enter a valid phone number for verification & renewal SMS alerts.',
+    };
   }
   const email = (input.email ?? '').trim();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -806,5 +815,183 @@ export function buildLocationAttendanceAnalytics(
     items: ordered.slice(0, Math.max(1, limit)),
   };
 }
+
+export const MONTHLY_SUBSCRIPTION_FEE_GHS = 150;
+export const SUBSCRIPTION_CYCLE_DAYS = 30;
+export const RENEWAL_REMINDER_WINDOW_DAYS = 10;
+const MS_PER_DAY = 86_400_000;
+
+export function computeNextMonthlyExpiryIso(
+  currentExpiryIso?: string | null,
+  nowMs: number = Date.now(),
+  cycleDays: number = SUBSCRIPTION_CYCLE_DAYS,
+): string {
+  const currentMs = currentExpiryIso ? new Date(currentExpiryIso).getTime() : NaN;
+  const anchorMs = Number.isFinite(currentMs) && currentMs > nowMs ? currentMs : nowMs;
+  return new Date(anchorMs + cycleDays * MS_PER_DAY).toISOString();
+}
+
+export function evaluateCompanyAccessLock(
+  company: CompanyAccountRecord | null | undefined,
+  nowMs: number = Date.now(),
+): CompanyAccessEvaluation {
+  if (!company) {
+    return {
+      locked: true,
+      reason: 'payment_required',
+      title: 'Workspace Subscription Required',
+      message:
+        'Complete your GH₵150 monthly Moolre subscription payment so Super-Admin can verify and activate your dashboard.',
+      daysRemaining: null,
+      expiresAtIso: null,
+      needsRenewalSoon: false,
+    };
+  }
+
+  if (company.approvalStatus === 'Suspended') {
+    return {
+      locked: true,
+      reason: 'suspended',
+      title: 'Company Workspace Suspended',
+      message:
+        'Access to this workspace has been suspended by platform administration. Contact support to restore access.',
+      daysRemaining: 0,
+      expiresAtIso: company.subscriptionExpiresAt ?? null,
+      needsRenewalSoon: false,
+    };
+  }
+
+  if (company.approvalStatus !== 'Approved') {
+    if (company.paymentStatus === 'Paid') {
+      return {
+        locked: true,
+        reason: 'pending_approval',
+        title: 'Awaiting Super-Admin Verification & Approval',
+        message:
+          'Your Moolre subscription payment has been received. Super-Admin has been notified via SMS and will approve your workspace shortly, triggering your dashboard link via SMS.',
+        daysRemaining: null,
+        expiresAtIso: company.subscriptionExpiresAt ?? null,
+        needsRenewalSoon: false,
+      };
+    }
+
+    return {
+      locked: true,
+      reason: 'payment_required',
+      title: 'Complete Monthly Subscription Payment',
+      message:
+        'Your company account is registered. Complete your GH₵150 monthly payment via Moolre below to notify Super-Admin for verification and approval.',
+      daysRemaining: null,
+      expiresAtIso: null,
+      needsRenewalSoon: false,
+    };
+  }
+
+  const expiresAtIso = company.subscriptionExpiresAt ?? null;
+  if (expiresAtIso) {
+    const expiryMs = new Date(expiresAtIso).getTime();
+    if (!Number.isFinite(expiryMs) || nowMs >= expiryMs) {
+      return {
+        locked: true,
+        reason: 'subscription_expired',
+        title: 'Monthly Subscription Expired — Dashboard Locked',
+        message:
+          'Your 30-day Sentinel GuardOps subscription has expired. Renew your GH₵150 monthly plan via Moolre to immediately unlock your dashboard.',
+        daysRemaining: 0,
+        expiresAtIso,
+        needsRenewalSoon: false,
+      };
+    }
+
+    const daysRemaining = Math.max(1, Math.ceil((expiryMs - nowMs) / MS_PER_DAY));
+    return {
+      locked: false,
+      reason: null,
+      title: 'Subscription Active',
+      message: `Active monthly plan · ${daysRemaining} day(s) remaining.`,
+      daysRemaining,
+      expiresAtIso,
+      needsRenewalSoon: daysRemaining <= RENEWAL_REMINDER_WINDOW_DAYS,
+    };
+  }
+
+  if (company.subscriptionStatus !== 'Active') {
+    return {
+      locked: true,
+      reason: 'subscription_expired',
+      title: 'Monthly Subscription Required',
+      message:
+        'Your monthly subscription is inactive. Complete a GH₵150 payment via Moolre to restore full dashboard access.',
+      daysRemaining: 0,
+      expiresAtIso: null,
+      needsRenewalSoon: false,
+    };
+  }
+
+  return {
+    locked: false,
+    reason: null,
+    title: 'Subscription Active',
+    message: 'Active monthly subscription.',
+    daysRemaining: null,
+    expiresAtIso: null,
+    needsRenewalSoon: false,
+  };
+}
+
+export function isCompanyEligibleForRenewalReminder(
+  company: CompanyAccountRecord,
+  nowMs: number = Date.now(),
+): boolean {
+  if (company.approvalStatus !== 'Approved') return false;
+  if (company.subscriptionStatus !== 'Active') return false;
+  if (!company.subscriptionExpiresAt) return false;
+  if (!isValidSmsPhoneNumber(company.contactPhone)) return false;
+
+  const access = evaluateCompanyAccessLock(company, nowMs);
+  if (access.locked || access.daysRemaining === null) return false;
+  if (access.daysRemaining <= 0 || access.daysRemaining > RENEWAL_REMINDER_WINDOW_DAYS) {
+    return false;
+  }
+
+  return company.renewalReminderSentForExpiryIso !== company.subscriptionExpiresAt;
+}
+
+export function normalizePhoneForMoolreGhana(rawPhone: string): string {
+  const smsNormalized = normalizePhoneForSms(rawPhone);
+  if (smsNormalized.startsWith('+233') && smsNormalized.length === 13) {
+    return `0${smsNormalized.slice(4)}`;
+  }
+  return smsNormalized.replace(/^\+/, '');
+}
+
+export function validateMoolreCheckoutInput(input: {
+  channel?: string;
+  payerPhone?: string;
+}): { valid: boolean; channel?: MoolrePaymentChannel; payerPhone?: string; error?: string } {
+  const allowed: MoolrePaymentChannel[] = ['LINK', 'MTN', 'Telecel', 'AT'];
+  if (!input.channel || !allowed.includes(input.channel as MoolrePaymentChannel)) {
+    return {
+      valid: false,
+      error: 'Please select a valid Moolre payment method (Web Checkout, MTN, Telecel, or AT).',
+    };
+  }
+  const channel = input.channel as MoolrePaymentChannel;
+  if (channel !== 'LINK') {
+    if (!isValidSmsPhoneNumber(input.payerPhone)) {
+      return {
+        valid: false,
+        error: 'Please enter a valid Ghana Mobile Money number to receive the payment prompt.',
+      };
+    }
+    return {
+      valid: true,
+      channel,
+      payerPhone: normalizePhoneForMoolreGhana(input.payerPhone ?? ''),
+    };
+  }
+  return { valid: true, channel };
+}
+
 
 

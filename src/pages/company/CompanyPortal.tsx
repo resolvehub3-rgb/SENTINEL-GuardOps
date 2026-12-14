@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -47,6 +48,7 @@ import { OperationsMap } from '../../components/common/OperationsMap';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { UserAvatar } from '../../components/common/UserAvatar';
 import { EmptyState, LoadingSkeleton } from '../../components/common/EmptyState';
+import { CompanyLockAndBillingGate } from '../../components/company/CompanyLockAndBillingGate';
 import { CompanySubpages } from './CompanySubpages';
 import { apiRequest } from '../../services/api';
 import { useRealtime } from '../../context/RealtimeContext';
@@ -64,11 +66,13 @@ import type {
   AttendanceRecord,
   BillingInvoiceRecord,
   ClientRecord,
+  CompanyAccessEvaluation,
   CompanyAccountRecord,
   DutyScheduleRecord,
   GuardRecord,
   IncidentRecord,
   LocationRecord,
+  MoolrePaymentRecord,
   NotificationRecord,
   OccurrenceRecord,
   ShiftReportRecord,
@@ -81,6 +85,9 @@ import type { CompanyKpiSummary } from '../../utils/operations';
 interface CompanyOverviewPayload {
   companyName: string;
   companyProfile: CompanyAccountRecord | null;
+  accessLock: CompanyAccessEvaluation;
+  moolreConfigured: boolean;
+  moolrePayments: MoolrePaymentRecord[];
   kpis: CompanyKpiSummary;
   liveMapGuards: GuardRecord[];
   allGuards: GuardRecord[];
@@ -134,7 +141,16 @@ function describeSmsOutcome(dispatches: SmsTransactionRecord[]): string {
 
 export function CompanyPortal() {
   const { showToast } = useToast();
-  const [activeRoute, setActiveRoute] = useState('dashboard');
+  const location = useLocation();
+  const initialVerifyRef = useMemo(
+    () => new URLSearchParams(location.search).get('ref'),
+    [location.search],
+  );
+  const [activeRoute, setActiveRoute] = useState(() =>
+    location.pathname.includes('/subscription') || location.pathname.includes('/billing')
+      ? 'billing'
+      : 'dashboard',
+  );
   const [period, setPeriod] = useState<'today' | '7d' | '30d'>('7d');
   const [data, setData] = useState<CompanyOverviewPayload | null>(null);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
@@ -143,6 +159,12 @@ export function CompanyPortal() {
   const [sirenMuted, setSirenMuted] = useState(false);
   const [sosBusyId, setSosBusyId] = useState<string | null>(null);
   const [sosNowMs, setSosNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (location.pathname.includes('/subscription') || location.pathname.includes('/billing')) {
+      setActiveRoute('billing');
+    }
+  }, [location.pathname]);
 
   // Full Live Map Filters
   const [mapSearch, setMapSearch] = useState('');
@@ -333,6 +355,8 @@ export function CompanyPortal() {
     }
 
     if (
+      event === 'company:updated' ||
+      event === 'billing:updated' ||
       event.startsWith('duty:') ||
       event.startsWith('guard:') ||
       event.startsWith('supervisor:') ||
@@ -613,6 +637,24 @@ export function CompanyPortal() {
   const cardCls =
     'rounded-xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] p-5';
 
+  if (!loading && data?.accessLock?.locked) {
+    return (
+      <CompanyLockAndBillingGate
+        mode="locked-gate"
+        companyName={data.companyName}
+        companyProfile={data.companyProfile}
+        accessLock={data.accessLock}
+        moolreConfigured={data.moolreConfigured}
+        invoices={data.invoices}
+        moolrePayments={data.moolrePayments}
+        activeGuardsCount={data.companyProfile?.guardsCount ?? 0}
+        locationsCount={data.companyProfile?.locationsCount ?? 0}
+        initialVerifyRef={initialVerifyRef}
+        onRefreshData={loadData}
+      />
+    );
+  }
+
   return (
     <DashboardShell
       headerTitle="Security Company Dashboard"
@@ -624,6 +666,31 @@ export function CompanyPortal() {
       notifications={notifications}
       onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
     >
+      {/* 10-Day Subscription Renewal Reminder Banner */}
+      {data && !data.accessLock?.locked && data.accessLock?.needsRenewalSoon && activeRoute !== 'billing' && (
+        <div className="mb-5 rounded-xl border border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <div className="text-xs">
+              <p className="font-bold text-slate-900 dark:text-white">
+                Monthly Subscription Expires in {data.accessLock.daysRemaining} Day
+                {data.accessLock.daysRemaining === 1 ? '' : 's'}
+              </p>
+              <p className="text-slate-600 dark:text-slate-300">
+                Renew via Moolre (GH₵150/month) before expiry to prevent automatic workspace lock across Company, Supervisor, and Guard portals.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveRoute('billing')}
+            className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold shrink-0 cursor-pointer"
+          >
+            Renew Monthly Plan
+          </button>
+        </div>
+      )}
+
       {/* Active SOS Emergency Siren Banner */}
       {openSosAlerts.length > 0 && (
         <section
@@ -1460,6 +1527,11 @@ export function CompanyPortal() {
           activeRoute={activeRoute}
           companyName={data.companyName}
           companyProfile={data.companyProfile}
+          accessLock={data.accessLock}
+          moolreConfigured={data.moolreConfigured}
+          moolrePayments={data.moolrePayments}
+          initialVerifyRef={initialVerifyRef}
+          onRefreshBilling={loadData}
           guards={data.allGuards}
           locations={data.locations}
           supervisors={data.supervisors}

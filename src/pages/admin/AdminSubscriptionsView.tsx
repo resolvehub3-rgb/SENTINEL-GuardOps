@@ -3,6 +3,7 @@ import {
   Building2,
   CheckCircle2,
   CreditCard,
+  MessageSquare,
   Search,
   Shield,
   ShieldAlert,
@@ -18,6 +19,15 @@ interface AdminSubscriptionsViewProps {
   kpis: AdminKpiSummary;
   onSelectCompany: (company: CompanyAccountRecord) => void;
   onQuickAction: (companyId: string, action: 'activate' | 'renew' | 'suspend') => Promise<void>;
+  onRunReminderSweep?: () => Promise<void>;
+  runningReminderSweep?: boolean;
+}
+
+function getDaysRemaining(expiresIso?: string): number | null {
+  if (!expiresIso) return null;
+  const ms = new Date(expiresIso).getTime() - Date.now();
+  if (Number.isNaN(ms)) return null;
+  return Math.ceil(ms / (24 * 60 * 60 * 1000));
 }
 
 export function AdminSubscriptionsView({
@@ -25,9 +35,13 @@ export function AdminSubscriptionsView({
   kpis,
   onSelectCompany,
   onQuickAction,
+  onRunReminderSweep,
+  runningReminderSweep = false,
 }: AdminSubscriptionsViewProps) {
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'Active' | 'Trial' | 'Expired'>('all');
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | 'Active' | 'Pending Payment' | 'Trial' | 'Expired'
+  >('all');
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -37,6 +51,7 @@ export function AdminSubscriptionsView({
         return (
           c.name.toLowerCase().includes(q) ||
           c.contactPerson.toLowerCase().includes(q) ||
+          (c.contactPhone ?? '').toLowerCase().includes(q) ||
           c.planName.toLowerCase().includes(q)
         );
       }
@@ -64,10 +79,21 @@ export function AdminSubscriptionsView({
             SaaS Subscriptions Management
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Oversee company plan tiers, subscription lifecycle status, seat capacity, and SMS
-            quotas.
+            Oversee monthly Moolre billing cycles, verification status, seat capacity, and 10-day SMS renewal reminders.
           </p>
         </div>
+
+        {onRunReminderSweep && (
+          <button
+            type="button"
+            disabled={runningReminderSweep}
+            onClick={() => void onRunReminderSweep()}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#10A878] hover:bg-[#0D9167] text-white text-xs font-bold shadow-sm disabled:opacity-60 cursor-pointer"
+          >
+            <MessageSquare className="w-3.5 h-3.5" />
+            {runningReminderSweep ? 'Checking & Sending...' : 'Check & Send 10-Day Renewal SMS'}
+          </button>
+        )}
       </div>
 
       {/* Subscription KPIs */}
@@ -81,9 +107,12 @@ export function AdminSubscriptionsView({
           icon={CheckCircle2}
         />
         <KpiCard
-          label="Trial Accounts"
-          value={kpis.trialSubscriptions}
-          trend="Pending conversion"
+          label="Pending Payment / Trial"
+          value={
+            companies.filter((c) => c.subscriptionStatus === 'Pending Payment').length +
+            kpis.trialSubscriptions
+          }
+          trend="Awaiting Moolre settlement"
           trendDirection="flat"
           tone="amber"
           icon={Shield}
@@ -91,7 +120,7 @@ export function AdminSubscriptionsView({
         <KpiCard
           label="Expired Subscriptions"
           value={kpis.expiredSubscriptions}
-          trend="Requires renewal"
+          trend="Locked pending renewal"
           trendDirection="down"
           tone="navy"
           icon={ShieldAlert}
@@ -135,7 +164,7 @@ export function AdminSubscriptionsView({
       <div className={cardCls}>
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div className="flex flex-wrap items-center gap-1.5">
-            {(['all', 'Active', 'Trial', 'Expired'] as const).map((tab) => (
+            {(['all', 'Active', 'Pending Payment', 'Trial', 'Expired'] as const).map((tab) => (
               <button
                 key={tab}
                 type="button"
@@ -157,7 +186,7 @@ export function AdminSubscriptionsView({
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter company or plan..."
+              placeholder="Filter company or phone..."
               className="pl-8 pr-3 py-2 rounded-lg border border-slate-200 dark:border-[#24395D] bg-slate-50 dark:bg-[#0D182D] text-xs w-60 focus:outline-none focus:border-[#10A878]"
             />
           </div>
@@ -168,10 +197,11 @@ export function AdminSubscriptionsView({
             <thead>
               <tr className="border-b border-slate-200 dark:border-[#1E2E4A] text-[11px] font-bold uppercase tracking-wider text-slate-400">
                 <th className="py-3 pr-4">Company</th>
-                <th className="py-3 px-3">Plan Tier</th>
-                <th className="py-3 px-3 text-right">Guards / Sites</th>
-                <th className="py-3 px-3">SMS Quota</th>
-                <th className="py-3 px-3 text-right">Monthly Fee</th>
+                <th className="py-3 px-3">Payment</th>
+                <th className="py-3 px-3">Cycle Expiry</th>
+                <th className="py-3 px-3">10d SMS</th>
+                <th className="py-3 px-3 text-right">Guards</th>
+                <th className="py-3 px-3 text-right">Fee</th>
                 <th className="py-3 px-3">Status</th>
                 <th className="py-3 pl-3 text-right">Actions</th>
               </tr>
@@ -179,42 +209,68 @@ export function AdminSubscriptionsView({
             <tbody className="divide-y divide-slate-100 dark:divide-[#1A2A46] text-xs">
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-slate-400">
-                    No company subscriptions yet.
+                  <td colSpan={8} className="py-10 text-center text-slate-400">
+                    No company subscriptions match this view.
                   </td>
                 </tr>
               ) : (
-                filtered.slice(0, 15).map((comp) => {
-                  const smsPct = Math.min(
-                    100,
-                    Math.round((comp.smsCreditsUsed / Math.max(1, comp.smsCreditsLimit)) * 100),
-                  );
+                filtered.slice(0, 20).map((comp) => {
+                  const daysLeft = getDaysRemaining(comp.subscriptionExpiresAt);
+                  const reminderSentForCycle =
+                    Boolean(comp.subscriptionExpiresAt) &&
+                    comp.renewalReminderSentForExpiryIso === comp.subscriptionExpiresAt;
+
                   return (
                     <tr key={comp.id} className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]">
                       <td className="py-3 pr-4">
                         <p className="font-bold text-slate-900 dark:text-white">{comp.name}</p>
-                        <p className="text-[11px] text-slate-400">{comp.contactEmail}</p>
+                        <p className="text-[11px] text-slate-400">
+                          {comp.contactPhone || comp.contactEmail}
+                        </p>
                       </td>
-                      <td className="py-3 px-3 font-semibold text-slate-700 dark:text-slate-200">
-                        {comp.planName}
+                      <td className="py-3 px-3">
+                        <StatusBadge label={comp.paymentStatus ?? 'Unpaid'} compact />
+                      </td>
+                      <td className="py-3 px-3 tabular-nums">
+                        {comp.subscriptionExpiresAt ? (
+                          <div>
+                            <p className="font-semibold text-slate-800 dark:text-slate-200">
+                              {comp.subscriptionExpiresAt.slice(0, 10)}
+                            </p>
+                            <p
+                              className={`text-[10px] font-semibold ${
+                                daysLeft !== null && daysLeft <= 0
+                                  ? 'text-red-500'
+                                  : daysLeft !== null && daysLeft <= 10
+                                    ? 'text-amber-500'
+                                    : 'text-slate-400'
+                              }`}
+                            >
+                              {daysLeft !== null
+                                ? daysLeft <= 0
+                                  ? 'Expired'
+                                  : `${daysLeft}d remaining`
+                                : '—'}
+                            </p>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">Not started</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3">
+                        {reminderSentForCycle ? (
+                          <StatusBadge label="Sent" tone="emerald" compact />
+                        ) : daysLeft !== null && daysLeft > 0 && daysLeft <= 10 ? (
+                          <StatusBadge label="Due" tone="amber" compact />
+                        ) : (
+                          <span className="text-[11px] text-slate-400">—</span>
+                        )}
                       </td>
                       <td className="py-3 px-3 text-right tabular-nums text-slate-600 dark:text-slate-300">
                         <span className="inline-flex items-center gap-1">
                           <Users className="w-3 h-3 text-slate-400" />
-                          {comp.guardsCount} / {comp.locationsCount}
+                          {comp.guardsCount}
                         </span>
-                      </td>
-                      <td className="py-3 px-3 w-36">
-                        <div className="flex justify-between text-[10px] text-slate-400 mb-1 tabular-nums">
-                          <span>{comp.smsCreditsUsed}</span>
-                          <span>{smsPct}%</span>
-                        </div>
-                        <div className="h-1.5 rounded-full bg-slate-100 dark:bg-[#0D182D] overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-[#10A878]"
-                            style={{ width: `${smsPct}%` }}
-                          />
-                        </div>
                       </td>
                       <td className="py-3 px-3 text-right font-bold tabular-nums text-slate-900 dark:text-white">
                         GH₵{comp.monthlyFee.toLocaleString()}
@@ -253,3 +309,4 @@ export function AdminSubscriptionsView({
     </div>
   );
 }
+

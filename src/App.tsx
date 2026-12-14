@@ -75,7 +75,12 @@ function RoleRouter() {
         <Route path="/pricing" element={<PricingPage />} />
         <Route path="/about" element={<AboutPage />} />
         <Route path="/contact" element={<ContactPage />} />
-        <Route path="/register" element={<Navigate to={homePath} replace />} />
+        <Route
+          path="/register"
+          element={
+            <Navigate to={user.role === 'company' ? '/company/subscription' : homePath} replace />
+          }
+        />
         <Route path="/login" element={<Navigate to={homePath} replace />} />
         <Route path="/activate" element={<Navigate to={homePath} replace />} />
         {user.role === 'company' && <Route path="/company/*" element={<CompanyPortal />} />}

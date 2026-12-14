@@ -10,15 +10,19 @@ import {
   Eye,
   FileText,
   LayoutDashboard,
+  Lock,
+  LogOut,
   MapPin,
   Megaphone,
   Radio,
+  RefreshCw,
   Search,
   Settings,
   Shield,
   ShieldAlert,
   User,
 } from 'lucide-react';
+import { BrandLogo } from '../../components/common/BrandLogo';
 import { ChangePasswordCard } from '../../components/common/ChangePasswordCard';
 import { DashboardShell } from '../../components/common/DashboardShell';
 import type { SidebarNavGroup } from '../../components/common/DashboardShell';
@@ -36,6 +40,7 @@ import type {
   AnnouncementRecord,
   AttendanceRecord,
   AuthUser,
+  CompanyAccessEvaluation,
   DutyScheduleRecord,
   GuardRecord,
   IncidentRecord,
@@ -48,6 +53,7 @@ import type { SupervisorKpiSummary } from '../../utils/operations';
 
 interface SupervisorOverviewPayload {
   supervisor: AuthUser;
+  accessLock?: CompanyAccessEvaluation;
   kpis: SupervisorKpiSummary;
   assignedGuards: GuardRecord[];
   assignedLocations: LocationRecord[];
@@ -118,6 +124,8 @@ export function SupervisorPortal() {
     }
 
     if (
+      event === 'company:updated' ||
+      event === 'billing:updated' ||
       event.startsWith('duty:') ||
       event.startsWith('guard:') ||
       event.startsWith('supervisor:') ||
@@ -202,6 +210,48 @@ export function SupervisorPortal() {
 
   const cardCls =
     'rounded-xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#121E36] p-5';
+
+  if (!loading && data?.accessLock?.locked) {
+    return (
+      <div className="min-h-screen bg-[#0B1324] text-white flex flex-col items-center justify-center p-6">
+        <div className="max-w-md w-full rounded-2xl border border-[#1E2E4A] bg-[#121E36] p-7 text-center space-y-5 shadow-2xl">
+          <div className="flex justify-center">
+            <BrandLogo size="md" lightText />
+          </div>
+          <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center mx-auto">
+            <Lock className="w-6 h-6 text-amber-400" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-lg font-extrabold tracking-tight">
+              {data.accessLock.title || 'Workspace Access Locked'}
+            </h1>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              {data.accessLock.message ||
+                'Your company subscription is pending activation or monthly renewal. Contact your security company owner to restore portal access.'}
+            </p>
+          </div>
+          <div className="flex items-center justify-center gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={() => void loadData()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#10A878] hover:bg-[#0D9167] text-white text-xs font-bold cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh Status
+            </button>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#24395D] hover:bg-white/5 text-slate-200 text-xs font-semibold cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <DashboardShell

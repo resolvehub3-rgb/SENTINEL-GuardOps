@@ -11,13 +11,17 @@ import {
   computeAdminMetrics,
   computeBillingTotals,
   computeCompanyMetrics,
+  computeNextMonthlyExpiryIso,
   computeSupervisorMetrics,
+  evaluateCompanyAccessLock,
   filterOnDutyGuardsForLiveMap,
   formatShortLocationLabel,
   formatShiftDuration,
+  isCompanyEligibleForRenewalReminder,
   isSosAlertOpen,
   isValidSmsPhoneNumber,
   isWithinGhanaBounds,
+  normalizePhoneForMoolreGhana,
   normalizePhoneForSms,
   resolveInitialMapViewport,
   resolveShiftWindow,
@@ -32,6 +36,7 @@ import {
   validateGuardUpdateInput,
   validateIncidentInput,
   validateMaintenanceConfigInput,
+  validateMoolreCheckoutInput,
   validateOccurrenceInput,
   validatePasswordChangeInput,
   validateReportReviewAction,
@@ -302,11 +307,12 @@ test('formatShiftDuration formats elapsed HH:MM:SS cleanly', () => {
   assert.equal(formatShiftDuration(null, now), '00:00:00');
 });
 
-test('validateCompanyRegistrationInput validates required company onboarding fields', () => {
+test('validateCompanyRegistrationInput validates required company onboarding fields and phone', () => {
   assert.equal(
     validateCompanyRegistrationInput({
       companyName: 'A',
       contactName: 'Kwame Mensah',
+      phone: '+233245550190',
       email: 'ops@shieldgh.com',
       password: 'Password123',
     }).valid,
@@ -316,6 +322,17 @@ test('validateCompanyRegistrationInput validates required company onboarding fie
     validateCompanyRegistrationInput({
       companyName: 'Accra Shield Security Ltd',
       contactName: 'Kwame Mensah',
+      phone: '123',
+      email: 'ops@shieldgh.com',
+      password: 'Password123',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateCompanyRegistrationInput({
+      companyName: 'Accra Shield Security Ltd',
+      contactName: 'Kwame Mensah',
+      phone: '0245550190',
       email: 'bad-email',
       password: 'Password123',
     }).valid,
@@ -325,6 +342,7 @@ test('validateCompanyRegistrationInput validates required company onboarding fie
     validateCompanyRegistrationInput({
       companyName: 'Accra Shield Security Ltd',
       contactName: 'Kwame Mensah',
+      phone: '0245550190',
       email: 'ops@shieldgh.com',
       password: 'short',
     }).valid,
@@ -334,6 +352,7 @@ test('validateCompanyRegistrationInput validates required company onboarding fie
     validateCompanyRegistrationInput({
       companyName: 'Accra Shield Security Ltd',
       contactName: 'Kwame Mensah',
+      phone: '0245550190',
       email: 'ops@shieldgh.com',
       password: 'StrongPassword2026',
     }).valid,
@@ -832,5 +851,116 @@ test('buildLocationAttendanceAnalytics aggregates real site metrics, SLA tiers, 
   });
   assert.equal(lowestFirst.items[0].id, 'loc3');
 });
+
+test('evaluateCompanyAccessLock enforces Moolre payment, manual Super-Admin approval, and monthly expiry lock guard', () => {
+  const now = new Date('2026-12-01T12:00:00.000Z').getTime();
+  const baseCompany: CompanyAccountRecord = {
+    id: 'comp-1',
+    name: 'Accra Watch Ltd',
+    contactPerson: 'Kojo Mensah',
+    contactEmail: 'kojo@accrawatch.gh',
+    contactPhone: '+233245550190',
+    registeredAt: '2026-12-01',
+    guardsCount: 0,
+    locationsCount: 0,
+    approvalStatus: 'Pending',
+    subscriptionStatus: 'Pending Payment',
+    paymentStatus: 'Unpaid',
+    planName: 'Enterprise',
+    monthlyFee: 150,
+    smsCreditsUsed: 0,
+    smsCreditsLimit: 1000,
+  };
+
+  // 1. Newly registered company before Moolre payment -> locked (payment_required)
+  const step1 = evaluateCompanyAccessLock(baseCompany, now);
+  assert.equal(step1.locked, true);
+  assert.equal(step1.reason, 'payment_required');
+
+  // 2. Paid via Moolre, still Pending Super-Admin approval -> locked (pending_approval), NEVER auto-approved
+  const paidPending: CompanyAccountRecord = { ...baseCompany, paymentStatus: 'Paid' };
+  const step2 = evaluateCompanyAccessLock(paidPending, now);
+  assert.equal(step2.locked, true);
+  assert.equal(step2.reason, 'pending_approval');
+
+  // 3. Approved with 25 days left -> unlocked, not yet in 10-day reminder window
+  const approved25Days: CompanyAccountRecord = {
+    ...paidPending,
+    approvalStatus: 'Approved',
+    subscriptionStatus: 'Active',
+    subscriptionExpiresAt: new Date(now + 25 * 86_400_000).toISOString(),
+  };
+  const step3 = evaluateCompanyAccessLock(approved25Days, now);
+  assert.equal(step3.locked, false);
+  assert.equal(step3.reason, null);
+  assert.equal(step3.daysRemaining, 25);
+  assert.equal(step3.needsRenewalSoon, false);
+  assert.equal(isCompanyEligibleForRenewalReminder(approved25Days, now), false);
+
+  // 4. Approved with 10 days left -> unlocked, needsRenewalSoon=true, eligible for 10-day SMS reminder once
+  const approved10Days: CompanyAccountRecord = {
+    ...approved25Days,
+    subscriptionExpiresAt: new Date(now + 10 * 86_400_000).toISOString(),
+  };
+  const step4 = evaluateCompanyAccessLock(approved10Days, now);
+  assert.equal(step4.locked, false);
+  assert.equal(step4.daysRemaining, 10);
+  assert.equal(step4.needsRenewalSoon, true);
+  assert.equal(isCompanyEligibleForRenewalReminder(approved10Days, now), true);
+
+  // Once reminded for this cycle, do not send duplicate SMS
+  const alreadyReminded: CompanyAccountRecord = {
+    ...approved10Days,
+    renewalReminderSentForExpiryIso: approved10Days.subscriptionExpiresAt,
+  };
+  assert.equal(isCompanyEligibleForRenewalReminder(alreadyReminded, now), false);
+
+  // 5. Subscription expired -> locked (subscription_expired)
+  const expired: CompanyAccountRecord = {
+    ...approved25Days,
+    subscriptionExpiresAt: new Date(now - 60_000).toISOString(),
+  };
+  const step5 = evaluateCompanyAccessLock(expired, now);
+  assert.equal(step5.locked, true);
+  assert.equal(step5.reason, 'subscription_expired');
+  assert.equal(isCompanyEligibleForRenewalReminder(expired, now), false);
+
+  // 6. Suspended -> locked (suspended)
+  const suspended: CompanyAccountRecord = {
+    ...approved25Days,
+    approvalStatus: 'Suspended',
+  };
+  assert.equal(evaluateCompanyAccessLock(suspended, now).reason, 'suspended');
+});
+
+test('computeNextMonthlyExpiryIso and Moolre validators behave reliably', () => {
+  const now = new Date('2026-12-01T00:00:00.000Z').getTime();
+
+  // Early renewal preserves remaining 5 days + adds 30 days = 35 days
+  const fiveDaysLeft = new Date(now + 5 * 86_400_000).toISOString();
+  const extendedEarly = computeNextMonthlyExpiryIso(fiveDaysLeft, now);
+  assert.equal(
+    Math.round((new Date(extendedEarly).getTime() - now) / 86_400_000),
+    35,
+  );
+
+  // Expired renewal resets to 30 days from now
+  const past = new Date(now - 3 * 86_400_000).toISOString();
+  const extendedExpired = computeNextMonthlyExpiryIso(past, now);
+  assert.equal(
+    Math.round((new Date(extendedExpired).getTime() - now) / 86_400_000),
+    30,
+  );
+
+  assert.equal(normalizePhoneForMoolreGhana('+233 24 555 0190'), '0245550190');
+  assert.equal(normalizePhoneForMoolreGhana('0541234567'), '0541234567');
+
+  assert.equal(validateMoolreCheckoutInput({ channel: 'LINK' }).valid, true);
+  assert.equal(validateMoolreCheckoutInput({ channel: 'MTN', payerPhone: '' }).valid, false);
+  const momoCheck = validateMoolreCheckoutInput({ channel: 'MTN', payerPhone: '+233245550190' });
+  assert.equal(momoCheck.valid, true);
+  assert.equal(momoCheck.payerPhone, '0245550190');
+});
+
 
 

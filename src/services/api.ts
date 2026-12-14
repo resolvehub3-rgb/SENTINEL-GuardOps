@@ -1,4 +1,12 @@
-import type { AuthUser } from '../types/guardops';
+import type {
+  AuthUser,
+  BillingInvoiceRecord,
+  CompanyAccessEvaluation,
+  CompanyAccountRecord,
+  MoolrePaymentChannel,
+  MoolrePaymentRecord,
+  SmsTransactionRecord,
+} from '../types/guardops';
 
 const TOKEN_STORAGE_KEY = 'guardops_auth_token';
 
@@ -100,6 +108,52 @@ export interface SetupPasswordPayload {
   confirmPassword: string;
 }
 
+export interface CompanyBillingSummary {
+  companyProfile: CompanyAccountRecord | null;
+  accessLock: CompanyAccessEvaluation;
+  moolreConfigured: boolean;
+  monthlyFeeGhs: number;
+  invoices: BillingInvoiceRecord[];
+  moolrePayments: MoolrePaymentRecord[];
+}
+
+export interface MoolreCheckoutResponse {
+  payment: MoolrePaymentRecord;
+  invoice: BillingInvoiceRecord;
+  paymentLinkUrl?: string;
+  message: string;
+  settled: boolean;
+  accessLock: CompanyAccessEvaluation;
+}
+
+export interface MoolreVerifyResponse {
+  paid: boolean;
+  status: 'Paid' | 'Pending' | 'Failed';
+  message?: string;
+  payment?: MoolrePaymentRecord;
+  invoice?: BillingInvoiceRecord | null;
+  company?: CompanyAccountRecord | null;
+  adminSmsDispatch?: SmsTransactionRecord;
+  accessLock?: CompanyAccessEvaluation;
+}
+
+export const billingApi = {
+  getSummary: () => apiRequest<CompanyBillingSummary>('/api/company/billing/summary'),
+  initiateMoolreCheckout: (payload: {
+    channel: MoolrePaymentChannel;
+    payerPhone?: string;
+  }) =>
+    apiRequest<MoolreCheckoutResponse>('/api/company/billing/moolre/checkout', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyMoolrePayment: (externalRef: string) =>
+    apiRequest<MoolreVerifyResponse>('/api/company/billing/moolre/verify', {
+      method: 'POST',
+      body: JSON.stringify({ externalRef }),
+    }),
+};
+
 export const authApi = {
   login: (email: string, password: string) =>
     apiRequest<{ user: AuthUser; token: string }>('/api/auth/login', {
@@ -131,7 +185,12 @@ export const authApi = {
     password: string;
     phone?: string;
   }) =>
-    apiRequest<{ user: AuthUser; token: string }>('/api/auth/register-company', {
+    apiRequest<{
+      user: AuthUser;
+      company: CompanyAccountRecord;
+      accessLock: CompanyAccessEvaluation;
+      token: string;
+    }>('/api/auth/register-company', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

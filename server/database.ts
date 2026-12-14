@@ -17,6 +17,7 @@ import type {
   LocationRecord,
   MaintenanceConfig,
   MaintenanceHistoryRecord,
+  MoolrePaymentRecord,
   NotificationRecord,
   OccurrenceRecord,
   PlatformUserRecord,
@@ -56,6 +57,10 @@ export interface GuardOpsDatabase {
   guardShiftHistory: GuardShiftHistoryItem[];
   smsTransactions: SmsTransactionRecord[];
   sosAlerts: SosAlertRecord[];
+  moolrePayments: MoolrePaymentRecord[];
+  platformSettings: {
+    superAdminPhone: string;
+  };
   incidentSeries: {
     today: Array<{ label: string; current: number; previous: number }>;
     '7d': Array<{ label: string; current: number; previous: number }>;
@@ -110,6 +115,10 @@ function createInitialDatabase(): GuardOpsDatabase {
     guardShiftHistory: [],
     smsTransactions: [],
     sosAlerts: [],
+    moolrePayments: [],
+    platformSettings: {
+      superAdminPhone: process.env.SUPER_ADMIN_PHONE?.trim() || '',
+    },
     incidentSeries: {
       today: [],
       '7d': [],
@@ -238,6 +247,13 @@ async function loadInitialDatabase(): Promise<GuardOpsDatabase> {
         smsTransactions:
           parsed.smsTransactions ?? fallback.smsTransactions,
         sosAlerts: parsed.sosAlerts ?? fallback.sosAlerts,
+        moolrePayments: parsed.moolrePayments ?? fallback.moolrePayments,
+        platformSettings: {
+          superAdminPhone:
+            parsed.platformSettings?.superAdminPhone?.trim() ||
+            process.env.SUPER_ADMIN_PHONE?.trim() ||
+            '',
+        },
       };
       return hydrated;
     }

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Bell,
   Building2,
   CheckCircle2,
@@ -9,6 +10,7 @@ import {
   HeadphonesIcon,
   LayoutDashboard,
   MessageSquare,
+  Phone,
   Search,
   Server,
   Settings,
@@ -46,8 +48,10 @@ import type {
   CompanyAccountRecord,
   MaintenanceConfig,
   MaintenanceHistoryRecord,
+  MoolrePaymentRecord,
   NotificationRecord,
   PlatformUserRecord,
+  SmsTransactionRecord,
   SupportTicketRecord,
   SystemServiceHealthRecord,
 } from '../../types/guardops';
@@ -62,6 +66,12 @@ interface AdminOverviewPayload {
   systemHealth: SystemServiceHealthRecord[];
   platformUsers: PlatformUserRecord[];
   invoices: BillingInvoiceRecord[];
+  moolrePayments?: MoolrePaymentRecord[];
+  billingConfig?: {
+    moolreConfigured: boolean;
+    smsGatewayConfigured: boolean;
+    superAdminPhone: string;
+  };
   supportTickets: SupportTicketRecord[];
   auditLogs: AuditLogRecord[];
   maintenance: MaintenanceConfig;
@@ -82,6 +92,10 @@ export function AdminPortal() {
   const [loading, setLoading] = useState(true);
   const [companySearch, setCompanySearch] = useState('');
   const [selectedCompany, setSelectedCompany] = useState<CompanyAccountRecord | null>(null);
+  const [manageBusy, setManageBusy] = useState(false);
+  const [superAdminPhoneInput, setSuperAdminPhoneInput] = useState('');
+  const [savingBillingSettings, setSavingBillingSettings] = useState(false);
+  const [runningReminderSweep, setRunningReminderSweep] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
@@ -91,6 +105,9 @@ export function AdminPortal() {
       ]);
       setData(overview);
       setNotifications(notifRes.notifications);
+      if (overview.billingConfig) {
+        setSuperAdminPhoneInput(overview.billingConfig.superAdminPhone ?? '');
+      }
     } catch (err) {
       showToast({
         title: 'Failed to load platform overview',
@@ -125,14 +142,98 @@ export function AdminPortal() {
   const handleManageCompany = async (
     companyId: string,
     action: 'approve' | 'suspend' | 'activate' | 'renew',
+    forceWithoutPayment = false,
   ) => {
-    await apiRequest(`/api/admin/companies/${companyId}/manage`, {
-      method: 'POST',
-      body: JSON.stringify({ action }),
-    });
-    showToast({ title: `Company ${action}d`, tone: 'success' });
-    setSelectedCompany(null);
-    await loadData();
+    setManageBusy(true);
+    try {
+      const res = await apiRequest<{
+        company: CompanyAccountRecord;
+        approvalSmsDispatch?: SmsTransactionRecord;
+      }>(`/api/admin/companies/${companyId}/manage`, {
+        method: 'POST',
+        body: JSON.stringify({ action, forceWithoutPayment }),
+      });
+
+      let smsNote = '';
+      if (action === 'approve' && res.approvalSmsDispatch) {
+        const s = res.approvalSmsDispatch;
+        smsNote =
+          s.status === 'sent' || s.status === 'queued'
+            ? `Approval SMS with dashboard link sent to ${s.recipientPhone}.`
+            : `Approval SMS logged for ${s.recipientPhone} (${s.status === 'not_configured' ? 'configure SasuSync env vars for live delivery' : s.errorReason ?? s.status}).`;
+      }
+
+      showToast({
+        title: action === 'approve' ? `Approved ${res.company.name}` : `Company ${action}d`,
+        description: smsNote || undefined,
+        tone: 'success',
+      });
+      setSelectedCompany(null);
+      await loadData();
+    } catch (err) {
+      showToast({
+        title: `Unable to ${action} company`,
+        description: err instanceof Error ? err.message : 'Request failed',
+        tone: 'error',
+      });
+    } finally {
+      setManageBusy(false);
+    }
+  };
+
+  const handleRunReminderSweep = async () => {
+    setRunningReminderSweep(true);
+    try {
+      const res = await apiRequest<{
+        checkedCount: number;
+        remindedCompanyIds: string[];
+      }>('/api/admin/subscriptions/check-reminders', { method: 'POST' });
+      showToast({
+        title: '10-Day Renewal Reminder Sweep Complete',
+        description:
+          res.remindedCompanyIds.length > 0
+            ? `Dispatched ${res.remindedCompanyIds.length} SMS renewal reminder(s) out of ${res.checkedCount} eligible workspace(s).`
+            : `Checked ${res.checkedCount} subscription(s) — no new 10-day reminders due right now.`,
+        tone: 'success',
+      });
+      await loadData();
+    } catch (err) {
+      showToast({
+        title: 'Renewal sweep failed',
+        description: err instanceof Error ? err.message : 'Request failed',
+        tone: 'error',
+      });
+    } finally {
+      setRunningReminderSweep(false);
+    }
+  };
+
+  const handleSaveBillingSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingBillingSettings(true);
+    try {
+      const res = await apiRequest<{ superAdminPhone: string }>('/api/admin/billing-settings', {
+        method: 'POST',
+        body: JSON.stringify({ superAdminPhone: superAdminPhoneInput }),
+      });
+      setSuperAdminPhoneInput(res.superAdminPhone);
+      showToast({
+        title: 'Payment notification settings saved',
+        description: res.superAdminPhone
+          ? `Super-Admin Moolre payment SMS alerts will be sent to ${res.superAdminPhone}.`
+          : 'Super-Admin payment notification phone cleared.',
+        tone: 'success',
+      });
+      await loadData();
+    } catch (err) {
+      showToast({
+        title: 'Failed to save payment settings',
+        description: err instanceof Error ? err.message : 'Invalid phone number',
+        tone: 'error',
+      });
+    } finally {
+      setSavingBillingSettings(false);
+    }
   };
 
   const groups: SidebarNavGroup[] = [
@@ -359,15 +460,15 @@ export function AdminPortal() {
                           {comp.name}
                         </p>
                         <p className="text-[11px] text-slate-400 truncate">
-                          {comp.contactPerson} · {comp.registeredAt}
+                          {comp.contactPerson} · {comp.contactPhone || comp.contactEmail}
                         </p>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        <StatusBadge label={comp.approvalStatus} compact />
+                        <StatusBadge label={comp.paymentStatus ?? 'Unpaid'} compact />
                         <button
                           type="button"
                           onClick={() => setSelectedCompany(comp)}
-                          className="px-2 py-1 rounded-md bg-[#10A878] text-white text-[11px] font-semibold"
+                          className="px-2 py-1 rounded-md bg-[#10A878] text-white text-[11px] font-semibold cursor-pointer"
                         >
                           Manage
                         </button>
@@ -578,8 +679,8 @@ export function AdminPortal() {
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-[#1E2E4A] text-[11px] font-bold uppercase tracking-wider text-slate-400">
                     <th className="py-3 pr-4">Company</th>
-                    <th className="py-3 px-3">Contact</th>
-                    <th className="py-3 px-3 text-right">Guards</th>
+                    <th className="py-3 px-3">Contact &amp; Phone</th>
+                    <th className="py-3 px-3">Moolre Payment</th>
                     <th className="py-3 px-3">Approval</th>
                     <th className="py-3 px-3">Subscription</th>
                     <th className="py-3 pl-3 text-right">Action</th>
@@ -606,26 +707,44 @@ export function AdminPortal() {
                       <tr key={comp.id} className="hover:bg-slate-50/70 dark:hover:bg-white/3">
                         <td className="py-3 pr-4">
                           <p className="font-bold text-slate-900 dark:text-white">{comp.name}</p>
-                          <p className="text-[11px] text-slate-400">Registered {comp.registeredAt}</p>
+                          <p className="text-[11px] text-slate-400">
+                            Registered {comp.registeredAt} · {comp.guardsCount} guards
+                          </p>
                         </td>
                         <td className="py-3 px-3">
                           <p className="font-medium">{comp.contactPerson}</p>
-                          <p className="text-[11px] text-slate-400">{comp.contactEmail}</p>
+                          <p className="text-[11px] text-slate-400 font-mono-tabular">
+                            {comp.contactPhone || comp.contactEmail}
+                          </p>
                         </td>
-                        <td className="py-3 px-3 text-right font-bold tabular-nums">
-                          {comp.guardsCount}
+                        <td className="py-3 px-3">
+                          <div className="space-y-1">
+                            <StatusBadge label={comp.paymentStatus ?? 'Unpaid'} compact />
+                            {comp.latestPaymentRef && (
+                              <p className="text-[10px] text-slate-400 font-mono-tabular truncate max-w-[140px]">
+                                {comp.latestPaymentRef}
+                              </p>
+                            )}
+                          </div>
                         </td>
                         <td className="py-3 px-3">
                           <StatusBadge label={comp.approvalStatus} compact />
                         </td>
                         <td className="py-3 px-3">
-                          <StatusBadge label={comp.subscriptionStatus} compact />
+                          <div className="space-y-1">
+                            <StatusBadge label={comp.subscriptionStatus} compact />
+                            {comp.subscriptionExpiresAt && (
+                              <p className="text-[10px] text-slate-400 tabular-nums">
+                                Exp {comp.subscriptionExpiresAt.slice(0, 10)}
+                              </p>
+                            )}
+                          </div>
                         </td>
                         <td className="py-3 pl-3 text-right">
                           <button
                             type="button"
                             onClick={() => setSelectedCompany(comp)}
-                            className="px-3 py-1.5 rounded-lg bg-[#10A878] text-white text-[11px] font-semibold"
+                            className="px-3 py-1.5 rounded-lg bg-[#10A878] text-white text-[11px] font-semibold cursor-pointer"
                           >
                             Manage
                           </button>
@@ -672,6 +791,8 @@ export function AdminPortal() {
           kpis={data.kpis}
           onSelectCompany={setSelectedCompany}
           onQuickAction={handleManageCompany}
+          onRunReminderSweep={handleRunReminderSweep}
+          runningReminderSweep={runningReminderSweep}
         />
       ) : activeRoute === 'billing' ? (
         <AdminBillingInvoices
@@ -860,21 +981,93 @@ export function AdminPortal() {
           )}
         </div>
       ) : (
-        <AdminMaintenanceSettings
-          maintenance={data.maintenance}
-          history={data.maintenanceHistory}
-          onUpdated={() => {
-            void loadData();
-          }}
-        />
+        <div className="space-y-6">
+          {/* Moolre Payment & Super-Admin SMS Notification Settings */}
+          <section className={cardCls}>
+            <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  Moolre Billing &amp; SMS Alert Settings
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Configure the Super-Admin mobile number that receives instant SMS verification alerts whenever a company pays via Moolre.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusBadge
+                  label={
+                    data.billingConfig?.moolreConfigured
+                      ? 'Moolre API Connected'
+                      : 'Moolre Env Keys Required'
+                  }
+                  tone={data.billingConfig?.moolreConfigured ? 'emerald' : 'amber'}
+                  compact
+                />
+                <StatusBadge
+                  label={
+                    data.billingConfig?.smsGatewayConfigured
+                      ? 'SasuSync SMS Connected'
+                      : 'SMS Env Keys Required'
+                  }
+                  tone={data.billingConfig?.smsGatewayConfigured ? 'emerald' : 'amber'}
+                  compact
+                />
+              </div>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleSaveBillingSettings(e)}
+              className="flex flex-col sm:flex-row sm:items-end gap-3"
+            >
+              <div className="flex-1 max-w-md">
+                <label
+                  htmlFor="super-admin-sms-phone"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
+                >
+                  Super-Admin Payment Notification Phone (SMS)
+                </label>
+                <div className="relative">
+                  <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="super-admin-sms-phone"
+                    type="tel"
+                    value={superAdminPhoneInput}
+                    onChange={(e) => setSuperAdminPhoneInput(e.target.value)}
+                    placeholder="e.g. +233240000000 or 0240000000"
+                    className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-[#24395D] bg-slate-50 dark:bg-[#0D182D] text-xs text-slate-900 dark:text-white font-mono-tabular focus:outline-none focus:border-[#10A878]"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={savingBillingSettings}
+                className="px-4 py-2.5 rounded-xl bg-[#10A878] hover:bg-[#0D9167] text-white text-xs font-bold disabled:opacity-60 cursor-pointer shrink-0"
+              >
+                {savingBillingSettings ? 'Saving...' : 'Save Alert Phone'}
+              </button>
+            </form>
+          </section>
+
+          <AdminMaintenanceSettings
+            maintenance={data.maintenance}
+            history={data.maintenanceHistory}
+            onUpdated={() => {
+              void loadData();
+            }}
+          />
+        </div>
       )}
 
-      {/* Company Status Management Modal */}
+      {/* Company Status & Payment Verification Modal */}
       <Modal
         open={selectedCompany !== null}
         onClose={() => setSelectedCompany(null)}
         title={selectedCompany?.name ?? 'Manage Company'}
-        subtitle={selectedCompany ? `${selectedCompany.contactPerson} · ${selectedCompany.contactEmail}` : ''}
+        subtitle={
+          selectedCompany
+            ? `${selectedCompany.contactPerson} · ${selectedCompany.contactPhone || selectedCompany.contactEmail}`
+            : ''
+        }
       >
         {selectedCompany && (
           <div className="space-y-4 text-xs">
@@ -892,38 +1085,115 @@ export function AdminPortal() {
                 </div>
               </div>
               <div>
-                <span className="text-slate-400 block">Registered Guards</span>
-                <span className="font-bold tabular-nums">{selectedCompany.guardsCount}</span>
+                <span className="text-slate-400 block">Moolre Payment Status</span>
+                <div className="mt-1">
+                  <StatusBadge label={selectedCompany.paymentStatus ?? 'Unpaid'} compact />
+                </div>
               </div>
               <div>
-                <span className="text-slate-400 block">Plan Tier</span>
-                <span className="font-bold">{selectedCompany.planName}</span>
+                <span className="text-slate-400 block">Owner SMS Phone</span>
+                <span className="font-bold font-mono-tabular mt-1 block">
+                  {selectedCompany.contactPhone || 'Not provided'}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-400 block">Latest Moolre Ref</span>
+                <span className="font-mono-tabular font-semibold mt-1 block truncate">
+                  {selectedCompany.latestPaymentRef || 'None'}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-400 block">Subscription Expires</span>
+                <span className="font-bold tabular-nums mt-1 block">
+                  {selectedCompany.subscriptionExpiresAt
+                    ? selectedCompany.subscriptionExpiresAt.slice(0, 10)
+                    : 'Pending activation'}
+                </span>
               </div>
             </div>
 
+            {(() => {
+              const latestTx = data?.moolrePayments?.find(
+                (p) => p.companyId === selectedCompany.id,
+              );
+              if (!latestTx) return null;
+              return (
+                <div className="p-3 rounded-xl border border-slate-200 dark:border-[#1E2E4A] bg-white dark:bg-[#10213D]/60 space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-900 dark:text-white">
+                      Latest Moolre Transaction ({latestTx.channel})
+                    </span>
+                    <StatusBadge label={latestTx.status} compact />
+                  </div>
+                  <p className="text-slate-500 dark:text-slate-400 font-mono-tabular">
+                    GH₵{latestTx.amount.toLocaleString()} · Ref: {latestTx.externalRef}
+                    {latestTx.payerPhone ? ` · Payer: ${latestTx.payerPhone}` : ''}
+                  </p>
+                </div>
+              );
+            })()}
+
+            {selectedCompany.approvalStatus !== 'Approved' &&
+              selectedCompany.paymentStatus !== 'Paid' && (
+                <div className="p-3 rounded-xl border border-amber-500/35 bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <p>
+                    No verified Moolre payment has settled for this workspace yet. Standard approval
+                    is blocked until Moolre confirms GH₵150, unless you explicitly choose override approval.
+                  </p>
+                </div>
+              )}
+
             <div className="flex flex-wrap justify-end gap-2 pt-2">
               {selectedCompany.approvalStatus !== 'Approved' && (
-                <button
-                  type="button"
-                  onClick={() => void handleManageCompany(selectedCompany.id, 'approve')}
-                  className="px-4 py-2 rounded-lg bg-[#10A878] text-white font-semibold"
-                >
-                  Approve & Activate
-                </button>
+                selectedCompany.paymentStatus === 'Paid' ? (
+                  <button
+                    type="button"
+                    disabled={manageBusy}
+                    onClick={() => void handleManageCompany(selectedCompany.id, 'approve', false)}
+                    className="px-4 py-2 rounded-lg bg-[#10A878] hover:bg-[#0D9167] text-white font-semibold disabled:opacity-60 cursor-pointer"
+                  >
+                    {manageBusy ? 'Approving...' : 'Verify Payment & Approve (Send SMS Link)'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={manageBusy}
+                    onClick={() => void handleManageCompany(selectedCompany.id, 'approve', true)}
+                    className="px-4 py-2 rounded-lg border border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-semibold disabled:opacity-60 cursor-pointer"
+                  >
+                    {manageBusy ? 'Approving...' : 'Override Approve Without Payment'}
+                  </button>
+                )
               )}
+
+              {selectedCompany.approvalStatus === 'Approved' &&
+                selectedCompany.subscriptionStatus !== 'Active' && (
+                  <button
+                    type="button"
+                    disabled={manageBusy}
+                    onClick={() => void handleManageCompany(selectedCompany.id, 'renew')}
+                    className="px-4 py-2 rounded-lg bg-[#10A878] text-white font-semibold disabled:opacity-60 cursor-pointer"
+                  >
+                    Renew 30-Day Cycle
+                  </button>
+                )}
+
               {selectedCompany.approvalStatus !== 'Suspended' ? (
                 <button
                   type="button"
+                  disabled={manageBusy}
                   onClick={() => void handleManageCompany(selectedCompany.id, 'suspend')}
-                  className="px-4 py-2 rounded-lg border border-red-500/40 text-red-500 font-semibold"
+                  className="px-4 py-2 rounded-lg border border-red-500/40 text-red-500 font-semibold disabled:opacity-60 cursor-pointer"
                 >
                   Suspend Company
                 </button>
               ) : (
                 <button
                   type="button"
+                  disabled={manageBusy}
                   onClick={() => void handleManageCompany(selectedCompany.id, 'activate')}
-                  className="px-4 py-2 rounded-lg bg-[#10A878] text-white font-semibold"
+                  className="px-4 py-2 rounded-lg bg-[#10A878] text-white font-semibold disabled:opacity-60 cursor-pointer"
                 >
                   Reactivate Company
                 </button>

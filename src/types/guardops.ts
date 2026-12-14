@@ -29,9 +29,48 @@ export type ShiftReportStatus =
   | 'Returned for Correction'
   | 'Verified by Owner';
 
-export type CompanySubscriptionStatus = 'Active' | 'Trial' | 'Expired';
+export type CompanySubscriptionStatus = 'Active' | 'Trial' | 'Expired' | 'Pending Payment';
 
 export type CompanyApprovalStatus = 'Approved' | 'Pending' | 'In Review' | 'Suspended';
+
+export type CompanyPaymentStatus = 'Unpaid' | 'Pending Verification' | 'Paid';
+
+export type CompanyLockReason =
+  | 'payment_required'
+  | 'pending_approval'
+  | 'subscription_expired'
+  | 'suspended';
+
+export interface CompanyAccessEvaluation {
+  locked: boolean;
+  reason: CompanyLockReason | null;
+  title: string;
+  message: string;
+  daysRemaining: number | null;
+  expiresAtIso: string | null;
+  needsRenewalSoon: boolean;
+}
+
+export type MoolrePaymentChannel = 'LINK' | 'MTN' | 'Telecel' | 'AT';
+
+export interface MoolrePaymentRecord {
+  id: string;
+  externalRef: string;
+  companyId: string;
+  companyName: string;
+  invoiceId: string;
+  amount: number;
+  currency: 'GHS';
+  channel: MoolrePaymentChannel;
+  payerPhone?: string;
+  paymentLinkUrl?: string;
+  moolreTransactionId?: string;
+  purpose: 'initial_onboarding' | 'monthly_renewal';
+  status: 'Pending' | 'Paid' | 'Failed';
+  createdAt: string;
+  paidAt?: string;
+  superAdminNotifiedAt?: string;
+}
 
 export interface AuthUser {
   id: string;
@@ -276,11 +315,22 @@ export interface CompanyAccountRecord {
   name: string;
   contactPerson: string;
   contactEmail: string;
+  contactPhone?: string;
   registeredAt: string;
   guardsCount: number;
   locationsCount: number;
   approvalStatus: CompanyApprovalStatus;
   subscriptionStatus: CompanySubscriptionStatus;
+  paymentStatus?: CompanyPaymentStatus;
+  latestPaymentRef?: string;
+  latestPaymentProvider?: 'Moolre';
+  latestPaymentChannel?: MoolrePaymentChannel;
+  latestPaymentAmount?: number;
+  latestPaymentPaidAt?: string;
+  subscriptionStartedAt?: string;
+  subscriptionExpiresAt?: string;
+  renewalReminderSentForExpiryIso?: string;
+  lastRenewalReminderAt?: string;
   planName: 'Enterprise' | 'Growth' | 'Starter';
   monthlyFee: number;
   smsCreditsUsed: number;
@@ -306,6 +356,10 @@ export interface BillingInvoiceRecord {
   period: string;
   status: 'Paid' | 'Pending' | 'Overdue';
   issuedAt: string;
+  externalRef?: string;
+  provider?: 'Moolre' | 'Manual';
+  channel?: string;
+  paidAt?: string;
 }
 
 export interface SupportTicketRecord {
@@ -396,7 +450,7 @@ export interface MaintenanceHistoryRecord {
   timestamp: string;
 }
 
-export type SmsRecipientRole = 'guard' | 'supervisor' | 'client';
+export type SmsRecipientRole = 'guard' | 'supervisor' | 'client' | 'company' | 'admin';
 
 export type SmsCategory =
   | 'guard_registration'
@@ -404,6 +458,9 @@ export type SmsCategory =
   | 'client_registration'
   | 'station_assignment'
   | 'sos_alert'
+  | 'super_admin_payment_alert'
+  | 'company_approval'
+  | 'subscription_reminder'
   | 'manual';
 
 export type SmsDispatchStatus = 'sent' | 'queued' | 'failed' | 'not_configured';
