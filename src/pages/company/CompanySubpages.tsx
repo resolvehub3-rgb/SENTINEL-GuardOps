@@ -21,19 +21,11 @@ import {
   UserCheck,
   Users,
 } from 'lucide-react';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { UserAvatar } from '../../components/common/UserAvatar';
 import { Modal } from '../../components/common/Modal';
 import { EmptyState } from '../../components/common/EmptyState';
+import { LocationAttendanceAnalyticsChart } from '../../components/company/LocationAttendanceAnalyticsChart';
 import { useToast } from '../../context/ToastContext';
 import {
   ClientRegistrationModal,
@@ -2509,11 +2501,6 @@ export function CompanySubpages({
   }
 
   if (activeRoute === 'analytics' || activeRoute === 'reports') {
-    const locationChartData = locations.slice(0, 5).map((l) => ({
-      name: l.name.split(' ')[0],
-      attendance: l.attendanceRate,
-      onDuty: l.onDutyCount,
-    }));
     return (
       <div className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2538,38 +2525,7 @@ export function CompanySubpages({
           </button>
         </div>
 
-        <div className={cardCls}>
-          <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-4">
-            Attendance Rate by Top Security Locations (%)
-          </h3>
-          {locationChartData.length === 0 ? (
-            <EmptyState
-              title="No location analytics available yet"
-              description="Add security locations and deploy guards to view site performance charts."
-              icon={MapPin}
-            />
-          ) : (
-            <div className="h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={locationChartData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1E2E4A" opacity={0.35} />
-                  <XAxis dataKey="name" tick={{ fontSize: 12, fill: '#94A3B8' }} />
-                  <YAxis domain={[0, 100]} tick={{ fontSize: 12, fill: '#94A3B8' }} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#10213D',
-                      borderColor: '#1E2E4A',
-                      borderRadius: 10,
-                      color: '#fff',
-                      fontSize: 12,
-                    }}
-                  />
-                  <Bar dataKey="attendance" fill="#10A878" radius={[6, 6, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
+        <LocationAttendanceAnalyticsChart locations={locations} cardCls={cardCls} />
       </div>
     );
   }

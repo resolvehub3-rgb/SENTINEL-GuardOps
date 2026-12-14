@@ -5,12 +5,15 @@ import {
   GHANA_DEFAULT_CENTER,
   MAX_FIT_ZOOM,
   MIN_OPERATIONAL_ZOOM,
+  buildLocationAttendanceAnalytics,
   clampOperationalZoom,
+  classifyAttendanceSlaTier,
   computeAdminMetrics,
   computeBillingTotals,
   computeCompanyMetrics,
   computeSupervisorMetrics,
   filterOnDutyGuardsForLiveMap,
+  formatShortLocationLabel,
   formatShiftDuration,
   isSosAlertOpen,
   isValidSmsPhoneNumber,
@@ -783,4 +786,51 @@ test('Live Guard Locations map defaults to zoomed-in Ghana view and prevents zoo
   assert.equal(clampOperationalZoom(21, MAX_FIT_ZOOM), MAX_FIT_ZOOM);
   assert.equal(clampOperationalZoom(undefined), DEFAULT_OPERATIONS_ZOOM);
 });
+
+test('buildLocationAttendanceAnalytics aggregates real site metrics, SLA tiers, and sort modes', () => {
+  const empty = buildLocationAttendanceAnalytics([]);
+  assert.equal(empty.totalLocations, 0);
+  assert.equal(empty.averageAttendance, 0);
+  assert.equal(empty.topLocationName, null);
+  assert.equal(empty.items.length, 0);
+
+  assert.equal(classifyAttendanceSlaTier(95), 'nominal');
+  assert.equal(classifyAttendanceSlaTier(90), 'nominal');
+  assert.equal(classifyAttendanceSlaTier(84), 'watch');
+  assert.equal(classifyAttendanceSlaTier(68), 'critical');
+  assert.equal(formatShortLocationLabel('Airport City Financial Hub', 14), 'Airport City…');
+
+  const thirdLocation: LocationRecord = {
+    ...sampleLocations[1],
+    id: 'loc3',
+    name: 'Tema Harbor Depot Gate',
+    attendanceRate: 71,
+    assignedGuardsCount: 8,
+    onDutyCount: 5,
+  };
+  const summary = buildLocationAttendanceAnalytics([...sampleLocations, thirdLocation], {
+    sortBy: 'highest',
+    limit: 5,
+  });
+
+  assert.equal(summary.totalLocations, 3);
+  assert.equal(summary.averageAttendance, 88);
+  assert.equal(summary.totalOnDuty, 25);
+  assert.equal(summary.totalAssigned, 30);
+  assert.equal(summary.locationsMeetingSla, 2);
+  assert.equal(summary.topLocationName, 'Riverside Mall');
+  assert.equal(summary.topLocationRate, 98);
+  assert.deepEqual(
+    summary.items.map((i) => i.id),
+    ['loc1', 'loc2', 'loc3'],
+  );
+  assert.equal(summary.items[2].tier, 'critical');
+  assert.equal(summary.items[2].coverageRate, 63);
+
+  const lowestFirst = buildLocationAttendanceAnalytics([...sampleLocations, thirdLocation], {
+    sortBy: 'lowest',
+  });
+  assert.equal(lowestFirst.items[0].id, 'loc3');
+});
+
 

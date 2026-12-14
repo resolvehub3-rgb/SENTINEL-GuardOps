@@ -680,3 +680,131 @@ export function resolveInitialMapViewport(
   };
 }
 
+export type AttendanceSlaTier = 'nominal' | 'watch' | 'critical';
+
+export interface LocationAttendanceChartDatum {
+  id: string;
+  name: string;
+  shortName: string;
+  clientName: string;
+  zone: string;
+  attendanceRate: number;
+  onDutyCount: number;
+  assignedGuardsCount: number;
+  coverageRate: number;
+  status: LocationRecord['status'];
+  tier: AttendanceSlaTier;
+}
+
+export interface LocationAttendanceAnalyticsSummary {
+  averageAttendance: number;
+  totalOnDuty: number;
+  totalAssigned: number;
+  locationsMeetingSla: number;
+  totalLocations: number;
+  topLocationName: string | null;
+  topLocationRate: number;
+  items: LocationAttendanceChartDatum[];
+}
+
+export const ATTENDANCE_SLA_TARGET = 90;
+
+export function classifyAttendanceSlaTier(rate: number): AttendanceSlaTier {
+  if (rate >= ATTENDANCE_SLA_TARGET) return 'nominal';
+  if (rate >= 75) return 'watch';
+  return 'critical';
+}
+
+export function formatShortLocationLabel(name: string, maxLength = 20): string {
+  const clean = name.trim();
+  if (clean.length <= maxLength) return clean;
+  return `${clean.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+export function buildLocationAttendanceAnalytics(
+  locations: ReadonlyArray<LocationRecord>,
+  options: { sortBy?: 'highest' | 'lowest' | 'coverage'; limit?: number } = {},
+): LocationAttendanceAnalyticsSummary {
+  const sortBy = options.sortBy ?? 'highest';
+  const limit = options.limit ?? 8;
+
+  if (locations.length === 0) {
+    return {
+      averageAttendance: 0,
+      totalOnDuty: 0,
+      totalAssigned: 0,
+      locationsMeetingSla: 0,
+      totalLocations: 0,
+      topLocationName: null,
+      topLocationRate: 0,
+      items: [],
+    };
+  }
+
+  const mapped: LocationAttendanceChartDatum[] = locations.map((loc) => {
+    const rate = Math.max(0, Math.min(100, Math.round(loc.attendanceRate)));
+    const assigned = Math.max(0, loc.assignedGuardsCount);
+    const onDuty = Math.max(0, loc.onDutyCount);
+    const coverageRate =
+      assigned > 0 ? Math.min(100, Math.round((onDuty / assigned) * 100)) : 0;
+    return {
+      id: loc.id,
+      name: loc.name,
+      shortName: formatShortLocationLabel(loc.name),
+      clientName: loc.clientName,
+      zone: loc.zone,
+      attendanceRate: rate,
+      onDutyCount: onDuty,
+      assignedGuardsCount: assigned,
+      coverageRate,
+      status: loc.status,
+      tier: classifyAttendanceSlaTier(rate),
+    };
+  });
+
+  const sortedByHighest = [...mapped].sort(
+    (a, b) =>
+      b.attendanceRate - a.attendanceRate || b.onDutyCount - a.onDutyCount,
+  );
+  const top = sortedByHighest[0];
+
+  const ordered =
+    sortBy === 'lowest'
+      ? [...mapped].sort(
+          (a, b) =>
+            a.attendanceRate - b.attendanceRate ||
+            a.coverageRate - b.coverageRate,
+        )
+      : sortBy === 'coverage'
+        ? [...mapped].sort(
+            (a, b) =>
+              b.onDutyCount - a.onDutyCount ||
+              b.attendanceRate - a.attendanceRate,
+          )
+        : sortedByHighest;
+
+  const totalOnDuty = mapped.reduce((sum, item) => sum + item.onDutyCount, 0);
+  const totalAssigned = mapped.reduce(
+    (sum, item) => sum + item.assignedGuardsCount,
+    0,
+  );
+  const averageAttendance = Math.round(
+    mapped.reduce((sum, item) => sum + item.attendanceRate, 0) / mapped.length,
+  );
+  const locationsMeetingSla = mapped.filter(
+    (item) => item.attendanceRate >= ATTENDANCE_SLA_TARGET,
+  ).length;
+
+  return {
+    averageAttendance,
+    totalOnDuty,
+    totalAssigned,
+    locationsMeetingSla,
+    totalLocations: mapped.length,
+    topLocationName: top?.name ?? null,
+    topLocationRate: top?.attendanceRate ?? 0,
+    items: ordered.slice(0, Math.max(1, limit)),
+  };
+}
+
+
