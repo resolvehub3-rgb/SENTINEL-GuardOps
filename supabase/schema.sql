@@ -361,7 +361,8 @@ create table if not exists public.maintenance_history (
 create table if not exists public.guardops_state (
   id text primary key,
   data jsonb not null,
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  version bigint not null default 0
 );
 
 -- ---------------------------------------------------------------------------
@@ -468,3 +469,24 @@ values (
   now()
 )
 on conflict (id) do nothing;
+
+-- ---------------------------------------------------------------------------
+-- Server-side session store (Vercel/serverless deployment).
+-- Written only by the API via the service-role key. RLS enabled with no
+-- policies so the browser (anon key) can never touch session tokens.
+-- ---------------------------------------------------------------------------
+create table if not exists public.guardops_sessions (
+  token text primary key,
+  user_id text not null,
+  role text not null,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null
+);
+
+create index if not exists guardops_sessions_user_id_idx
+  on public.guardops_sessions (user_id);
+
+create index if not exists guardops_sessions_expires_at_idx
+  on public.guardops_sessions (expires_at);
+
+alter table public.guardops_sessions enable row level security;

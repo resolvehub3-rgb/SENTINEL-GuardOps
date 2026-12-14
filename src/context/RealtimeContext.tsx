@@ -1,4 +1,6 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import { supabase } from '../lib/supabase';
 
 type Listener = (event: string, payload: unknown) => void;
 
@@ -7,6 +9,15 @@ interface RealtimeContextValue {
   subscribe: (fn: Listener) => () => void;
 }
 
+interface BroadcastEnvelope {
+  event: string;
+  payload: unknown;
+  timestamp?: string;
+}
+
+const CHANNEL_NAME =
+  (import.meta.env.VITE_REALTIME_CHANNEL as string | undefined)?.trim() || 'guardops';
+
 const RealtimeContext = createContext<RealtimeContextValue | null>(null);
 
 export function RealtimeProvider({ children }: { children: React.ReactNode }) {
@@ -14,48 +25,42 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
   const listenersRef = useRef<Set<Listener>>(new Set());
 
   useEffect(() => {
-    let ws: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
+    const client = supabase;
+    if (!client) return undefined;
+
     let disposed = false;
+    const channel: RealtimeChannel = client.channel(CHANNEL_NAME);
 
-    const connect = () => {
-      if (disposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${protocol}//${window.location.host}/ws`;
-      ws = new WebSocket(url);
-
-      ws.onopen = () => {
-        if (!disposed) setConnected(true);
-      };
-
-      ws.onmessage = (msg) => {
-        try {
-          const parsed = JSON.parse(msg.data as string) as { event: string; payload: unknown };
-          for (const listener of listenersRef.current) {
-            listener(parsed.event, parsed.payload);
-          }
-        } catch {
-          // ignore malformed messages
-        }
-      };
-
-      ws.onclose = () => {
-        if (!disposed) {
-          setConnected(false);
-          reconnectTimer = window.setTimeout(connect, 2500);
-        }
-      };
-
-      ws.onerror = () => {
-        ws?.close();
-      };
+    const emit = (event: string, payload: unknown) => {
+      for (const listener of listenersRef.current) {
+        listener(event, payload);
+      }
     };
 
-    connect();
+    channel.on('broadcast', { event: 'guardops' }, ({ payload }) => {
+      if (disposed) return;
+      const envelope = payload as BroadcastEnvelope | null;
+      if (envelope && typeof envelope.event === 'string') {
+        emit(envelope.event, envelope.payload);
+      }
+    });
+
+    channel.subscribe((status) => {
+      if (disposed) return;
+      if (status === 'SUBSCRIBED') {
+        setConnected(true);
+        // Synthetic connect event — consumers (e.g. MaintenanceModal) listen
+        // for this name from the old WebSocket transport.
+        emit('ws:connected', { status: 'connected' });
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        setConnected(false);
+      }
+    });
+
     return () => {
       disposed = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      ws?.close();
+      setConnected(false);
+      void client.removeChannel(channel);
     };
   }, []);
 
