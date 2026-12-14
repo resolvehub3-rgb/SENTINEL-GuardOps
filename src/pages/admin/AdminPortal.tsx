@@ -16,6 +16,7 @@ import {
   Settings,
   Shield,
   ShieldCheck,
+  Trash2,
   UserCheck,
   Users,
 } from 'lucide-react';
@@ -92,6 +93,8 @@ export function AdminPortal() {
   const [loading, setLoading] = useState(true);
   const [companySearch, setCompanySearch] = useState('');
   const [selectedCompany, setSelectedCompany] = useState<CompanyAccountRecord | null>(null);
+  const [companyToDelete, setCompanyToDelete] = useState<CompanyAccountRecord | null>(null);
+  const [deletingCompany, setDeletingCompany] = useState(false);
   const [manageBusy, setManageBusy] = useState(false);
   const [superAdminPhoneInput, setSuperAdminPhoneInput] = useState('');
   const [savingBillingSettings, setSavingBillingSettings] = useState(false);
@@ -178,6 +181,34 @@ export function AdminPortal() {
       });
     } finally {
       setManageBusy(false);
+    }
+  };
+
+  const handleDeleteCompany = async (company: CompanyAccountRecord) => {
+    setDeletingCompany(true);
+    try {
+      await apiRequest<{ ok: boolean; removedCompanyId: string }>(
+        `/api/admin/companies/${company.id}`,
+        { method: 'DELETE' },
+      );
+      showToast({
+        title: `Deleted ${company.name}`,
+        description: 'Company workspace, users, sites, and records have been permanently removed.',
+        tone: 'info',
+      });
+      setCompanyToDelete(null);
+      if (selectedCompany?.id === company.id) {
+        setSelectedCompany(null);
+      }
+      await loadData();
+    } catch (err) {
+      showToast({
+        title: `Unable to delete ${company.name}`,
+        description: err instanceof Error ? err.message : 'Delete request failed',
+        tone: 'error',
+      });
+    } finally {
+      setDeletingCompany(false);
     }
   };
 
@@ -741,13 +772,25 @@ export function AdminPortal() {
                           </div>
                         </td>
                         <td className="py-3 pl-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedCompany(comp)}
-                            className="px-3 py-1.5 rounded-lg bg-[#10A878] text-white text-[11px] font-semibold cursor-pointer"
-                          >
-                            Manage
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              aria-label={`Manage ${comp.name}`}
+                              onClick={() => setSelectedCompany(comp)}
+                              className="px-3 py-1.5 rounded-lg bg-[#10A878] hover:bg-[#0D9167] text-white text-[11px] font-semibold cursor-pointer"
+                            >
+                              Manage
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Delete ${comp.name}`}
+                              onClick={() => setCompanyToDelete(comp)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-500/35 text-red-600 dark:text-red-400 hover:bg-red-500/10 text-[11px] font-semibold cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Delete</span>
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ));
@@ -1144,60 +1187,122 @@ export function AdminPortal() {
                 </div>
               )}
 
-            <div className="flex flex-wrap justify-end gap-2 pt-2">
-              {selectedCompany.approvalStatus !== 'Approved' && (
-                selectedCompany.paymentStatus === 'Paid' ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-[#1E2E4A]">
+              <button
+                type="button"
+                disabled={manageBusy}
+                onClick={() => setCompanyToDelete(selectedCompany)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-red-500/35 text-red-600 dark:text-red-400 hover:bg-red-500/10 font-semibold disabled:opacity-60 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Company</span>
+              </button>
+
+              <div className="flex flex-wrap justify-end gap-2">
+                {selectedCompany.approvalStatus !== 'Approved' && (
+                  selectedCompany.paymentStatus === 'Paid' ? (
+                    <button
+                      type="button"
+                      disabled={manageBusy}
+                      onClick={() => void handleManageCompany(selectedCompany.id, 'approve', false)}
+                      className="px-4 py-2 rounded-lg bg-[#10A878] hover:bg-[#0D9167] text-white font-semibold disabled:opacity-60 cursor-pointer"
+                    >
+                      {manageBusy ? 'Approving...' : 'Verify Payment & Approve (Send SMS Link)'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={manageBusy}
+                      onClick={() => void handleManageCompany(selectedCompany.id, 'approve', true)}
+                      className="px-4 py-2 rounded-lg border border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-semibold disabled:opacity-60 cursor-pointer"
+                    >
+                      {manageBusy ? 'Approving...' : 'Override Approve Without Payment'}
+                    </button>
+                  )
+                )}
+
+                {selectedCompany.approvalStatus === 'Approved' &&
+                  selectedCompany.subscriptionStatus !== 'Active' && (
+                    <button
+                      type="button"
+                      disabled={manageBusy}
+                      onClick={() => void handleManageCompany(selectedCompany.id, 'renew')}
+                      className="px-4 py-2 rounded-lg bg-[#10A878] text-white font-semibold disabled:opacity-60 cursor-pointer"
+                    >
+                      Renew 30-Day Cycle
+                    </button>
+                  )}
+
+                {selectedCompany.approvalStatus !== 'Suspended' ? (
                   <button
                     type="button"
                     disabled={manageBusy}
-                    onClick={() => void handleManageCompany(selectedCompany.id, 'approve', false)}
-                    className="px-4 py-2 rounded-lg bg-[#10A878] hover:bg-[#0D9167] text-white font-semibold disabled:opacity-60 cursor-pointer"
+                    onClick={() => void handleManageCompany(selectedCompany.id, 'suspend')}
+                    className="px-4 py-2 rounded-lg border border-red-500/40 text-red-500 font-semibold disabled:opacity-60 cursor-pointer"
                   >
-                    {manageBusy ? 'Approving...' : 'Verify Payment & Approve (Send SMS Link)'}
+                    Suspend Company
                   </button>
                 ) : (
                   <button
                     type="button"
                     disabled={manageBusy}
-                    onClick={() => void handleManageCompany(selectedCompany.id, 'approve', true)}
-                    className="px-4 py-2 rounded-lg border border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-semibold disabled:opacity-60 cursor-pointer"
-                  >
-                    {manageBusy ? 'Approving...' : 'Override Approve Without Payment'}
-                  </button>
-                )
-              )}
-
-              {selectedCompany.approvalStatus === 'Approved' &&
-                selectedCompany.subscriptionStatus !== 'Active' && (
-                  <button
-                    type="button"
-                    disabled={manageBusy}
-                    onClick={() => void handleManageCompany(selectedCompany.id, 'renew')}
+                    onClick={() => void handleManageCompany(selectedCompany.id, 'activate')}
                     className="px-4 py-2 rounded-lg bg-[#10A878] text-white font-semibold disabled:opacity-60 cursor-pointer"
                   >
-                    Renew 30-Day Cycle
+                    Reactivate Company
                   </button>
                 )}
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
 
-              {selectedCompany.approvalStatus !== 'Suspended' ? (
-                <button
-                  type="button"
-                  disabled={manageBusy}
-                  onClick={() => void handleManageCompany(selectedCompany.id, 'suspend')}
-                  className="px-4 py-2 rounded-lg border border-red-500/40 text-red-500 font-semibold disabled:opacity-60 cursor-pointer"
-                >
-                  Suspend Company
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={manageBusy}
-                  onClick={() => void handleManageCompany(selectedCompany.id, 'activate')}
-                  className="px-4 py-2 rounded-lg bg-[#10A878] text-white font-semibold disabled:opacity-60 cursor-pointer"
-                >
-                  Reactivate Company
-                </button>
-              )}
+      {/* Delete Registered Company Confirmation Modal */}
+      <Modal
+        open={companyToDelete !== null}
+        onClose={() => {
+          if (!deletingCompany) setCompanyToDelete(null);
+        }}
+        title="Delete Registered Company"
+        subtitle={
+          companyToDelete
+            ? `${companyToDelete.name} · ${companyToDelete.contactPerson}`
+            : ''
+        }
+      >
+        {companyToDelete && (
+          <div className="space-y-4 text-xs">
+            <div className="p-3.5 rounded-xl border border-red-500/35 bg-red-50 dark:bg-red-500/10 text-red-800 dark:text-red-200 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
+              <div className="space-y-1">
+                <p className="font-bold">Permanent Workspace Deletion</p>
+                <p>
+                  Deleting <strong>{companyToDelete.name}</strong> permanently removes its owner login,
+                  supervisors, guards, client stations, Moolre payment logs, invoices, and operational
+                  history, and immediately terminates active sessions.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingCompany}
+                onClick={() => setCompanyToDelete(null)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-[#24395D] text-slate-700 dark:text-slate-200 font-semibold disabled:opacity-60 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingCompany}
+                onClick={() => void handleDeleteCompany(companyToDelete)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-semibold disabled:opacity-60 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{deletingCompany ? 'Deleting...' : 'Delete Company'}</span>
+              </button>
             </div>
           </div>
         )}

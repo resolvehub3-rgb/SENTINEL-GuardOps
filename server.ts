@@ -4461,13 +4461,14 @@ async function startServer(): Promise<void> {
 
   app.delete('/api/admin/companies/:id', requireAuth, requireRole(['admin']), (req: AuthedRequest, res) => {
     const targetId = req.params.id;
+    const nowIso = new Date().toISOString();
     const removed = dbStore.mutate((db) => {
       const comp = db.companies.find((c) => c.id === targetId);
       if (!comp) return null;
 
-      const companyEmails = new Set(
-        db.users.filter((u) => u.companyId === targetId).map((u) => u.email.toLowerCase()),
-      );
+      const companyUsers = db.users.filter((u) => u.companyId === targetId);
+      const companyUserIds = new Set(companyUsers.map((u) => u.id));
+      const companyEmails = new Set(companyUsers.map((u) => u.email.toLowerCase()));
       const companyGuardIds = new Set(
         db.guards.filter((g) => g.companyId === targetId).map((g) => g.id),
       );
@@ -4498,7 +4499,28 @@ async function startServer(): Promise<void> {
         delete db.guardActiveShiftIso[gid];
       }
 
-      return comp;
+      db.activities.unshift({
+        id: `act-${Date.now()}`,
+        scope: 'admin',
+        type: 'company',
+        message: `Company deleted — ${comp.name}`,
+        timeAgo: 'Just now',
+        createdAt: nowIso,
+        statusLabel: 'Deleted',
+        tone: 'red',
+      });
+
+      db.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        actor: req.authUser!.name,
+        role: 'Super Admin',
+        action: 'Company Deleted',
+        target: comp.name,
+        timestamp: nowIso.replace('T', ' ').slice(0, 16) + ' UTC',
+        ipAddress: resolveClientIp(req),
+      });
+
+      return { company: comp, companyUserIds };
     });
 
     if (!removed) {
@@ -4506,7 +4528,17 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    res.json({ ok: true, removedCompanyId: removed.id });
+    for (const [tok, sess] of sessions.entries()) {
+      if (removed.companyUserIds.has(sess.userId)) {
+        sessions.delete(tok);
+      }
+    }
+
+    broadcastEvent('company:deleted', {
+      id: removed.company.id,
+      name: removed.company.name,
+    });
+    res.json({ ok: true, removedCompanyId: removed.company.id });
   });
 
   app.post('/api/admin/tickets/:id/resolve', requireAuth, requireRole(['admin']), (req, res) => {
