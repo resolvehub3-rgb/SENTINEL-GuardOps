@@ -7,7 +7,7 @@
   "crons": [
     {
       "path": "/api/cron/renewal-sweep",
-      "schedule": "0 */6 * * *"
+      "schedule": "0 0 * * *"
     }
   ],
   "rewrites": [
